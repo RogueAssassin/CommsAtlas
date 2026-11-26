@@ -213,3 +213,9 @@ input:focus,select:focus,textarea:focus {box-shadow:0 0 0 3px color-mix(in srgb,
  .empty-hero{box-shadow:none;}
  .plan{box-shadow:none;}
 }
+
+/* Short desktop screens (laptops): give the rack drawing most of the height. */
+@media screen and (min-width:992px) and (max-height:1000px){
+ .toolbar{padding:10px 18px;gap:10px;}
+ .bottom{max-height:24vh;}
+}

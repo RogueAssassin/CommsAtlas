@@ -147,7 +147,7 @@
 
   /* ---------- the floor page ---------- */
   const floorsOfSite = (siteId) => RB.get.floorsOf(siteId);
-  function tool() { const t = RB.ui.planTool; return t && RB.ui.nav && RB.ui.nav.type === 'floor' && RB.ui.nav.id === t.floorId ? t : null; }
+  function tool() { const t = RB.ui && RB.ui.planTool; return t && RB.ui.nav && RB.ui.nav.type === 'floor' && RB.ui.nav.id === t.floorId ? t : null; }
 
   RB.floorPlanHtml = function (floor) {
     const rooms = RB.get.roomsOf(floor.id);
