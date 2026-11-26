@@ -1260,8 +1260,18 @@ static class SelfTest
             Check("a plan id that is not 16 hex characters finds nothing", pr.Code == 404 || pr.Code == 400, pr.Code.ToString());
             var bigBody = new byte[WorkspaceStore.MaxPlanBytes + 2048]; bigBody[0] = 0x89; bigBody[1] = 0x50; bigBody[2] = 0x4E; bigBody[3] = 0x47;
             var refusedBig = false; var bigCode = 0;
-            try { pr = await Raw(HttpMethod.Post, "/api/v1/tenants/default/plans", editor, bigBody); bigCode = pr.Code; refusedBig = pr.Code == 413; }
-            catch (Exception e) when (e is HttpRequestException or IOException) { refusedBig = true; } // the server may close the connection instead of reading an oversized upload
+            // Sent on its own connection: the server may close it instead of reading an oversized upload, and a pooled
+            // connection closed that way would make the next, unrelated check fail.
+            try
+            {
+                using var oneShot = new HttpClient { BaseAddress = new Uri(url) };
+                using var bigReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/tenants/default/plans") { Content = new ByteArrayContent(bigBody) };
+                bigReq.Headers.Add("Authorization", "Bearer " + editor);
+                bigReq.Content.Headers.ContentType = new("application/octet-stream");
+                using var bigRes = await oneShot.SendAsync(bigReq);
+                bigCode = (int)bigRes.StatusCode; refusedBig = bigCode == 413;
+            }
+            catch (Exception e) when (e is HttpRequestException or IOException) { refusedBig = true; }
             Check("a picture over the size limit is refused (413, or the connection is closed)", refusedBig, bigCode.ToString());
             r = await Call(HttpMethod.Delete, "/api/v1/tenants/" + tid, admin);
             Check("an Admin cannot remove a tenant → 403", r.Code == 403, r.Code.ToString());
