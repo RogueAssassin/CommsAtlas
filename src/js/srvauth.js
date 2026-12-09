@@ -80,7 +80,8 @@
   async function startSso(p) {
     if (!subtle) throw new Error('Single sign-on needs this site to be opened over https.');
     const conf = await discover(p.issuer);
-    const state2 = b64u(rand(16)), nonce = b64u(rand(16)), verifier = b64u(rand(32));
+    const state2 = b64u(rand(16)), verifier = b64u(rand(32));
+    const { nonce } = await api('POST', '/auth/sso/nonce', {}); // the server accepts each of these once
     let scope = String(p.scopes || 'openid profile email').trim(); if (!/\bopenid\b/.test(scope)) scope = 'openid ' + scope;
     const q = new URLSearchParams({ client_id: p.clientId, redirect_uri: redirectUri(), scope, state: state2, nonce });
     if (p.flow === 'id_token') { q.set('response_type', 'id_token'); q.set('response_mode', 'fragment'); }
@@ -130,7 +131,7 @@
       const el = RB.html('<div class="gate" role="dialog" aria-modal="true" aria-labelledby="gateTitle"><div class="gate-card"></div></div>');
       document.body.appendChild(el); document.documentElement.classList.add('is-locked');
       const card = el.querySelector('.gate-card');
-      const head = '<div class="gate-brand">' + RB.wordLogo('gate-wordmark', 84) + '<em>Visualise · Document · Manage</em></div>';
+      const head = '<div class="gate-brand">' + RB.wordLogo('gate-wordmark', 84) + '</div>';
       function step(html, wire) {
         card.innerHTML = head + html + '<p class="gate-note">' + RB.icon('lock', 14) + ' Your records are kept on this CommsAtlas server and protected by your sign-in.</p>' + buildNote();
         if (wire) wire();
@@ -171,30 +172,46 @@
       function loginStep(msg) {
         const provs = state.providers || [];
         const sso = provs.length
-          ? '<div class="gate-or"><span>or</span></div><div class="gate-sso"><h2>Login via SSO</h2>' + provs.map((p) => '<button type="button" class="btn gate-wide gate-ssobtn" data-sso="' + esc(p.id) + '">' + RB.icon('key', 16) + '<span>Continue with ' + esc(p.name) + '</span></button>').join('') + '</div>'
-          : '<div class="gate-or"><span>or</span></div><div class="gate-sso"><h2>Login via SSO</h2><p class="hint">No single sign-on provider is connected yet. A Super Admin can add Microsoft, Google, Okta and more under Users &amp; access › Single sign-on.</p></div>';
-        step('<h1 id="gateTitle">Login</h1><p class="gate-sub">Sign in to open your sites, comms rooms and racks.</p>' + errP(msg) +
+          ? '<div class="gate-or"><span>or</span></div><div class="gate-sso">' + provs.map((p) => '<button type="button" class="btn gate-wide gate-ssobtn" data-sso="' + esc(p.id) + '">' + RB.icon('key', 16) + '<span>Continue with ' + esc(p.name) + '</span></button>').join('') + '</div>'
+          : '';
+        step('<h1 id="gateTitle">Sign in</h1><p class="gate-sub">Open your sites, comms rooms and racks.</p>' + errP(msg) +
           '<form class="form gate-form" novalidate>' +
           '<div class="field"><label for="gEmail">Email</label><input id="gEmail" name="email" type="email" autocomplete="username" required></div>' +
-          '<div class="field"><label for="gPw">Password</label><input id="gPw" name="pw" type="password" autocomplete="current-password" required></div>' +
-          '<button type="submit" class="btn btn--primary gate-wide">Login</button></form>' + sso +
+          '<div class="field" data-pw><label for="gPw">Password</label><input id="gPw" name="pw" type="password" autocomplete="current-password" required></div>' +
+          '<button type="submit" class="btn btn--primary gate-wide">Sign in</button>' +
+          '<button type="button" class="link-btn gate-alt" data-g="local" hidden>Use a ' + esc(RB.APP_NAME) + ' password instead</button></form>' + sso +
           (state.signup !== 'off' ? '<p class="gate-alt-row">New here? <button type="button" class="link-btn" data-g="signup">Create an account</button></p>' : ''),
         () => {
-          const form = card.querySelector('form');
+          const form = card.querySelector('form'), submitBtn = form.querySelector('[type=submit]');
+          const pwField = form.querySelector('[data-pw]'), localBtn = form.querySelector('[data-g=local]'), others = card.querySelectorAll('.gate-or, .gate-sso');
+          let routed = null, useLocal = false;
+          // An address on a provider's domain goes straight to that provider: no password box, one button.
+          function route() {
+            const domain = (form.email.value.split('@')[1] || '').trim().toLowerCase();
+            const match = (domain && provs.find((p) => (p.domains || []).includes(domain))) || null;
+            routed = useLocal ? null : match;
+            pwField.hidden = !!routed; localBtn.hidden = !routed;
+            others.forEach((o) => { o.hidden = !!routed; });
+            submitBtn.textContent = routed ? 'Continue to ' + routed.name : 'Sign in';
+          }
+          async function go(p, btn) {
+            const old = btn.innerHTML; busy(btn, true, 'Opening ' + p.name + '…');
+            try { await startSso(p); } catch (er) { btn.disabled = false; btn.innerHTML = old; fail(er.message); }
+          }
+          form.email.addEventListener('input', () => { useLocal = false; route(); });
           form.addEventListener('submit', (e) => {
             e.preventDefault();
+            route();
+            if (routed) return go(routed, submitBtn);
             if (!form.email.value.trim() || !form.pw.value) return fail('Enter your email and password.');
-            submit(form, () => api('POST', '/auth/login', { email: form.email.value, password: form.pw.value }), 'Login');
+            submit(form, () => api('POST', '/auth/login', { email: form.email.value, password: form.pw.value }), 'Sign in');
           });
-          card.addEventListener('click', async (e) => {
-            const b = e.target.closest('[data-sso],[data-g]'); if (!b) return;
-            if (b.dataset.g === 'signup') return signupStep();
-            const p = provs.find((x) => x.id === b.dataset.sso); if (!p) return;
-            const old = b.innerHTML; busy(b, true); b.textContent = 'Opening ' + p.name + '…';
-            try { await startSso(p); } catch (er) { b.disabled = false; b.innerHTML = old; fail(er.message); }
-          });
+          localBtn.addEventListener('click', () => { useLocal = true; route(); form.pw.focus(); });
+          const signup = card.querySelector('[data-g=signup]'); if (signup) signup.addEventListener('click', () => signupStep());
+          card.querySelectorAll('[data-sso]').forEach((b) => b.addEventListener('click', () => { const p = provs.find((x) => x.id === b.dataset.sso); if (p) go(p, b); }));
         });
       }
+
 
       function signupStep() {
         step('<h1 id="gateTitle">Create an account</h1><p class="gate-sub">' + (state.signup === 'open' ? 'You will be able to look at records straight away.' : 'An Admin needs to approve your account before you can sign in.') + '</p>' + errP() +
@@ -406,6 +423,7 @@
     A.signOut = () => signOut();
     RB.openAccount = openAccount;
     RB.openUsers = openUsers;
+    RB.toolsInUsers = true;
   }
 
   srv.boot = async function () {
@@ -456,11 +474,11 @@
       try {
         if (b.dataset.t === 'on') {
           const r = await api('POST', '/auth/2fa/begin'); tfa.dataset.secret = r.secret;
-          tfa.innerHTML = tfaSetupHtml(r.secret, r.uri) + '<div class="form"><div class="field field--half"><label for="acCode">Code from the app</label><input id="acCode" inputmode="numeric" autocomplete="one-time-code" maxlength="7"></div></div><div class="btn-row"><button type="button" class="btn sm btn--primary" data-t="confirm">Turn on</button><button type="button" class="btn sm" data-t="cancel">Cancel</button></div>';
+          tfa.innerHTML = tfaSetupHtml(r.secret, r.uri) + '<div class="form"><div class="field field--half"><label for="acCode">Code from the app</label><input id="acCode" inputmode="numeric" autocomplete="one-time-code" maxlength="7"></div><div class="field field--half"><label for="acPw">Your password</label><input id="acPw" type="password" autocomplete="current-password"></div></div><div class="btn-row"><button type="button" class="btn sm btn--primary" data-t="confirm">Turn on</button><button type="button" class="btn sm" data-t="cancel">Cancel</button></div>';
           tfa.querySelector('#acCode').focus();
         } else if (b.dataset.t === 'cancel') draw();
         else if (b.dataset.t === 'confirm') {
-          const r = await api('POST', '/auth/2fa/enable', { secret: tfa.dataset.secret, code: tfa.querySelector('#acCode').value });
+          const r = await api('POST', '/auth/2fa/enable', { secret: tfa.dataset.secret, code: tfa.querySelector('#acCode').value, password: tfa.querySelector('#acPw').value });
           me.totp = true; say('');
           tfa.innerHTML = '<p class="hint ok">' + RB.icon('shield', 14) + ' Two-step sign-in is on. Save these recovery codes: each works once, and they will not be shown again.</p>' + recoveryHtml(r.recovery);
           wireRecovery(tfa, r.recovery);
@@ -484,7 +502,7 @@
   function openUsers(tab) {
     if (!RB.auth.can('users')) { RB.auth.refuse('Users & access'); return; }
     const isSuper = () => me.role === 'super_admin';
-    const TABS = [['users', 'Users'], ['roles', 'Roles'], ['sso', 'Single sign-on', 5], ['security', 'Security', 5], ['activity', 'Activity'], ['backups', 'Backups']].filter((t) => !t[2] || rank(me) >= t[2]);
+    const TABS = [['users', 'Users'], ['roles', 'Roles'], ['tools', 'Tools'], ['sso', 'Single sign-on', 5], ['security', 'Security', 5], ['activity', 'Activity'], ['backups', 'Backups']].filter((t) => !t[2] || rank(me) >= t[2]);
     let cur = TABS.some((t) => t[0] === tab) ? tab : 'users';
     const body = RB.html('<div class="ua"><div class="ua-tabs" role="tablist" aria-label="Users and access"></div><div class="ua-pane"></div><p class="gate-err" role="alert" hidden></p></div>');
     const tabsEl = body.querySelector('.ua-tabs'), pane = body.querySelector('.ua-pane'), err = body.querySelector('.gate-err');
@@ -518,12 +536,15 @@
           '<div class="btn-row"><button type="submit" class="btn sm btn--primary">Add person</button></div><p class="gate-err" data-add-err role="alert" hidden></p></form><p class="hint">They choose their own password the first time they login.</p>';
       },
       roles() { return RB.rolesTableHtml(); },
+      tools() { return '<div class="ua-tools">' + RB.TOOLS.map((t) => '<button type="button" class="btn ua-tool" data-tool="' + t.id + '">' + RB.icon(t.icon, 18) + '<span>' + esc(t.label) + '</span></button>').join('') + '</div>'; },
       sso() {
-        const redirect = redirectUri();
-        return '<p class="intro">Let people login with the accounts they already have. Add one or more providers; each appears as a button under Login. The redirect address to register with the provider is <code class="tfa-key">' + esc(redirect) + '</code></p>' +
-          '<div class="sso-list">' + providers.map((p, i) => ssoCard(p, i)).join('') + '</div>' +
-          '<div class="btn-row"><select id="ssoAdd" aria-label="Provider to add">' + Object.entries(PRESETS).map(([k, v]) => '<option value="' + k + '">' + esc(v.label) + '</option>').join('') + '</select>' +
-          '<button type="button" class="btn sm" data-act="sso-add">Add provider</button><button type="button" class="btn sm btn--primary" data-act="sso-save">Save providers</button></div>';
+        const redirect = redirectUri(), any = providers.length > 0;
+        return '<ol class="sso-steps"><li>Register ' + esc(RB.APP_NAME) + ' with your provider, using the redirect address below.</li><li>Add the provider here and paste its client ID and issuer.</li><li>Enter your email domain, and those addresses go straight to it from the sign-in page.</li></ol>' +
+          '<div class="sso-redirect"><span>Redirect address</span><code class="tfa-key">' + esc(redirect) + '</code><button type="button" class="btn sm" data-act="sso-copy">Copy</button></div>' +
+          '<div class="sso-list">' + (any ? providers.map((p, i) => ssoCard(p, i)).join('') : '<p class="hint sso-empty">No provider yet. People sign in with a password.</p>') + '</div>' +
+          '<div class="btn-row sso-add"><select id="ssoAdd" aria-label="Provider to add">' + Object.entries(PRESETS).map(([k, v]) => '<option value="' + k + '">' + esc(v.label) + '</option>').join('') + '</select>' +
+          '<button type="button" class="btn sm" data-act="sso-add">Add provider</button>' +
+          (any || (settings.providers || []).length ? '<button type="button" class="btn sm btn--primary sso-savebtn" data-act="sso-save">Save changes</button>' : '') + '</div>';
       },
       security() {
         const p = settings.policy;
@@ -549,19 +570,20 @@
       const pr = PRESETS[p.preset] || PRESETS.other;
       const rules = (p.groupRoles || []).map((g) => g.group + ' = ' + g.role).join('\n');
       return '<details class="sso-card" data-i="' + i + '"' + (p._new ? ' open' : '') + '><summary><b>' + esc(p.name || pr.name) + '</b> <span class="hint">' + esc(pr.label) + (p.enabled === false ? ' · off' : '') + '</span></summary>' +
-        '<p class="hint">' + esc(pr.help) + '</p><div class="form">' +
+        '<p class="hint sso-help">' + esc(pr.help) + '</p><div class="form">' +
         '<div class="field field--half"><label>Button name</label><input data-k="name" value="' + esc(p.name || '') + '"></div>' +
         '<div class="field field--half"><label>Client ID</label><input data-k="clientId" value="' + esc(p.clientId || '') + '" autocomplete="off"></div>' +
         '<div class="field"><label>Issuer address</label><input data-k="issuer" value="' + esc(p.issuer || '') + '" placeholder="https://"></div>' +
-        '<div class="field field--half"><label>Only these email domains (optional)</label><input data-k="domains" value="' + esc(p.domains || '') + '" placeholder="example.com.au"></div>' +
+        '<div class="field field--half"><label>Email domains</label><input data-k="domains" value="' + esc(p.domains || '') + '" placeholder="example.com.au"></div>' +
+        '<label class="chk"><input type="checkbox" data-k="enabled"' + (p.enabled !== false ? ' checked' : '') + '> Show this provider on the sign-in page</label>' +
+        '<label class="chk"><input type="checkbox" data-k="autoCreate"' + (p.autoCreate !== false ? ' checked' : '') + '> Make an account the first time someone signs in</label>' +
+        '</div><details class="sso-more"><summary>Levels and groups</summary><div class="form">' +
         '<div class="field field--half"><label>People with no group get</label><select data-k="defaultRole"><option value="viewer"' + (p.defaultRole !== 'technician' && p.defaultRole !== 'editor' ? ' selected' : '') + '>Viewer</option><option value="technician"' + (p.defaultRole === 'technician' ? ' selected' : '') + '>Technician</option><option value="editor"' + (p.defaultRole === 'editor' ? ' selected' : '') + '>Editor</option></select></div>' +
         '<div class="field"><label>Group → level (one per line, e.g. <code>group-id = admin</code>)</label><textarea data-k="groups" rows="3" placeholder="aaaaaaaa-0000 = super_admin">' + esc(rules) + '</textarea></div>' +
         '<div class="field field--half"><label>Always Super Admin (emails)</label><input data-k="superAdmins" value="' + esc(Array.isArray(p.superAdmins) ? p.superAdmins.join(', ') : p.superAdmins || '') + '"></div>' +
         '<div class="field field--half"><label>Groups claim</label><input data-k="groupClaim" value="' + esc(p.groupClaim || 'groups') + '"></div>' +
         '<label class="chk"><input type="checkbox" data-k="requireGroup"' + (p.requireGroup ? ' checked' : '') + '> Refuse people who are in none of the groups above</label>' +
-        '<label class="chk"><input type="checkbox" data-k="autoCreate"' + (p.autoCreate !== false ? ' checked' : '') + '> Make an account the first time someone logs in</label>' +
-        '<label class="chk"><input type="checkbox" data-k="enabled"' + (p.enabled !== false ? ' checked' : '') + '> Show this provider on the Login page</label>' +
-        '</div><div class="btn-row"><button type="button" class="link-btn danger" data-act="sso-del" data-i="' + i + '">Remove this provider</button></div></details>';
+        '</div></details><div class="btn-row"><button type="button" class="link-btn danger" data-act="sso-del" data-i="' + i + '">Remove this provider</button></div></details>';
     }
     function readSso() {
       return providers.map((p, i) => {
@@ -589,6 +611,8 @@
     }
     body.addEventListener('click', async (e) => {
       const t = e.target.closest('[data-tab]'); if (t) { cur = t.dataset.tab; draw(); return; }
+      const tool = e.target.closest('[data-tool]');
+      if (tool) { const x = RB.TOOLS.find((y) => y.id === tool.dataset.tool); dlg.close(); if (x) x.run(); return; }
       const b = e.target.closest('[data-act]'); if (!b) return;
       const id = b.dataset.id, a = b.dataset.act;
       try {
@@ -615,9 +639,10 @@
         else if (a === 'reset2fa') { if (!confirm('Turn off two-step sign-in for this person? They can set it up again.')) return; await api('POST', '/users/' + id + '/reset-2fa'); }
         else if (a === 'pw') { const pw = prompt('Temporary password (at least 10 characters). They choose their own at next login.'); if (!pw) return; await api('POST', '/users/' + id + '/password', { password: pw }); RB.toast('Password set'); return; }
         else if (a === 'remove') { if (!confirm('Remove this person? This can not be undone.')) return; await api('DELETE', '/users/' + id); }
-        else if (a === 'sso-add') { const k = pane.querySelector('#ssoAdd').value; const pr = PRESETS[k]; providers = readSso(); providers.push({ preset: k, name: pr.name, issuer: pr.issuer, flow: pr.flow, scopes: 'openid profile email', enabled: true, autoCreate: true, groupClaim: 'groups', groupRoles: [], _new: true }); pane.innerHTML = PANES.sso(); return; }
+        else if (a === 'sso-copy') { try { await navigator.clipboard.writeText(redirectUri()); RB.toast('Redirect address copied'); } catch (er) { RB.toast('Select the address and copy it', 'error'); } return; }
+        else if (a === 'sso-add') { const k = pane.querySelector('#ssoAdd').value; const pr = PRESETS[k]; providers = readSso(); providers.push({ domains: providers.length ? '' : (me.email || '').split('@')[1] || '', preset: k, name: pr.name, issuer: pr.issuer, flow: pr.flow, scopes: 'openid profile email', enabled: true, autoCreate: true, groupClaim: 'groups', groupRoles: [], _new: true }); pane.innerHTML = PANES.sso(); return; }
         else if (a === 'sso-del') { providers = readSso(); providers.splice(+b.dataset.i, 1); pane.innerHTML = PANES.sso(); return; }
-        else if (a === 'sso-save') { providers = readSso(); const r = await api('PUT', '/settings/sso', { providers }); providers = r.providers; RB.toast('Single sign-on saved'); pane.innerHTML = PANES.sso(); return; }
+        else if (a === 'sso-save') { providers = readSso(); const r = await api('PUT', '/settings/sso', { providers }); providers = r.providers; settings.providers = r.providers; RB.toast('Single sign-on saved'); pane.innerHTML = PANES.sso(); return; }
         else if (a === 'backup-now') { const r = await api('POST', '/admin/backup'); RB.toast('Backed up: ' + r.file); return; }
         else if (a === 'restore') {
           if (!confirm('Restore this earlier save? The current records are kept as a save too.')) return;
@@ -651,7 +676,7 @@
         }
       } catch (er) { say(er.message); }
     });
-    RB.modal.open({ title: 'Users & access', body, wide: true, sticky: true, actions: [{ label: 'Done', kind: 'primary', onClick: (m) => m.close() }] });
+    const dlg = RB.modal.open({ title: 'Users & access', body, wide: true, sticky: true, actions: [{ label: 'Done', kind: 'primary', onClick: (m) => m.close() }] });
     draw();
   }
 })();

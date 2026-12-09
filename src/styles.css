@@ -1083,3 +1083,54 @@ select:disabled { opacity: .6; }
 .lvl-img img { width: 100%; height: 100%; object-fit: cover; }
 @media print { .fp .btn, .fp-banner, .levels .btn { display: none !important; } }
 .cr-sec.fp, .cr-sec.levels { display: block; }
+
+/* sign-in routing and the single sign-on tab */
+.gate-form [hidden], .gate-card .gate-or[hidden], .gate-card .gate-sso[hidden] { display: none; }
+.sso-steps { margin: 0 0 12px; padding-left: 20px; color: var(--text-2); font-size: 13px; display: grid; gap: 3px; }
+.sso-redirect { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--text-3); }
+.sso-redirect code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.sso-empty { border: 1px dashed var(--border); border-radius: var(--r); padding: 14px; text-align: center; }
+.sso-card .sso-help { margin: 8px 0; }
+.sso-more { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+.sso-more summary { cursor: pointer; font-size: 13px; color: var(--text-2); margin-bottom: 8px; }
+.sso-add .sso-savebtn { margin-left: auto; }.ua-tools { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+.ua-tool { justify-content: flex-start; gap: 10px; height: 52px; }.ua-tabs { overflow-y: hidden; }
+.sso-add select { width: auto; flex: 0 1 280px; }
+.gate-form [data-g=local] { display: block; margin: 0 auto; }
+.gate-form [data-g=local][hidden] { display: none; }
+
+/* rack power and weight */
+.rack-load { display: grid; gap: 8px; margin: 8px 0; }
+.load-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-2); }
+.load-head b { color: var(--text); font-weight: 600; }
+.load-row.is-near .load-bar span { background: #d97706; }
+.load-row.is-over .load-bar span { background: var(--danger); }
+.load-row.is-over .load-head b { color: var(--danger); }
+
+/* cables are measured on screen before printing, so the sheet must be laid out (out of sight) first */
+@media screen { body.is-printing #print { display: block; position: absolute; left: -10000px; top: 0; width: 1000px; } }
+.multi-list { list-style: none; margin: 8px 0 10px; padding: 0; display: grid; gap: 2px; font-size: 13px; }
+.multi-list li { display: grid; grid-template-columns: 44px 1fr; gap: 8px; padding: 3px 0; border-bottom: 1px dashed var(--border); }
+.multi-u { color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+/* other cables fade back when a port, device or trace is in focus */
+.cables .cable, .cables .cable-end { transition: opacity .15s ease; }
+.cables.has-focus .cable:not(.is-rel) { opacity: .14; filter: none; }
+.cables.has-focus .cable-end:not(.is-rel) { opacity: .3; }
+.cables.has-focus .cable.is-rel { opacity: 1; }
+/* Device library (NetBox) in Build a device, and UniFi tech specs */
+.devlib { display: grid; gap: 6px; padding: 12px; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); }
+.devlib .sub { margin: 0; }
+.devlib-row { display: grid; grid-template-columns: 1fr 1.4fr auto; gap: 8px; align-items: end; }
+.devlib-row label { display: grid; gap: 4px; font-size: 12px; color: var(--text-3); }
+.devlib-say:empty { display: none; }
+@media (max-width: 640px) { .devlib-row { grid-template-columns: 1fr; } }
+.tspec-sec .btn-row { margin-top: 6px; }
+.tspec-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin: 4px 0 14px; }
+.tspec-fact { display: grid; gap: 2px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); }
+.tspec-fact span { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-3); }
+.tspec-fact b { font-size: 13px; font-weight: 600; color: var(--text); }
+.tspec-group { border-top: 1px solid var(--border); padding: 6px 0; }
+.tspec-group summary { cursor: pointer; font-weight: 600; font-size: 13px; padding: 4px 0; color: var(--accent); }
+.tspec-group th { text-align: left; font-weight: 500; color: var(--text-2); width: 46%; vertical-align: top; }
+.tspec-apply { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 8px 10px; margin-bottom: 10px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface-2); font-size: 13px; }

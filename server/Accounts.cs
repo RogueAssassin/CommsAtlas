@@ -24,8 +24,9 @@ sealed class Accounts(Db db, TokenService tokens)
 {
     public static readonly string[] Levels = ["viewer", "technician", "editor", "admin", "super_admin"];
     public static int Rank(string role) => Array.IndexOf(Levels, role) + 1;
-    public const int PwMin = 10, PwMax = 128, Iter = 310_000;
-    public const int LockAfter = 5, LockSeconds = 300;
+    public const int PwMin = 10, PwMax = 128, Iter = 600_000; // OWASP 2023 for PBKDF2-SHA256; older hashes are upgraded at sign-in
+    /** Wrong passwords: 5 from one address locks that address out of that account for 5 minutes; 20 from anywhere locks the account for 15. */
+    public const int LockAfter = 5, LockSeconds = 300, AccountLockAfter = 20, AccountLockSeconds = 900;
     readonly byte[] totpKey = tokens.Derive("totp-secrets-v1");
     readonly ConcurrentDictionary<string, Queue<long>> ipHits = new();
 
@@ -80,7 +81,11 @@ sealed class Accounts(Db db, TokenService tokens)
         if (status is not null) { db.Exec("UPDATE users SET status=$v WHERE id=$i", ("$v", status), ("$i", id)); if (status != "active") RevokeAll(id); }
         if (roleFrom is not null) db.Exec("UPDATE users SET role_from=$v WHERE id=$i", ("$v", roleFrom), ("$i", id));
     }
-    public void Delete(string id) => db.Exec("DELETE FROM users WHERE id=$i", ("$i", id));
+    public void Delete(string id)
+    {
+        db.Exec("DELETE FROM users WHERE id=$i", ("$i", id));
+        db.Exec("DELETE FROM settings WHERE key=$k OR (key LIKE 'sso-sub:%' AND value=$i)", ("$k", "sso-user:" + id), ("$i", id)); // single sign-on links
+    }
 
     /* ---------- passwords ---------- */
     public static string HashPassword(string pw)
@@ -102,7 +107,15 @@ sealed class Accounts(Db db, TokenService tokens)
     public void SetPassword(string id, string pw, bool mustChange)
     {
         db.Exec("UPDATE users SET pass_hash=$p, must_change=$m, failed=0, locked_until=0 WHERE id=$i", ("$p", HashPassword(pw)), ("$m", mustChange ? 1 : 0), ("$i", id));
+        if (ById(id) is { } who) ForgetTries(who.Email);
     }
+
+    /** The main Super Admin: the earliest local one (made at first setup). It can't be switched off, lowered or removed. */
+    public string? PrimaryId() => db.Scalar<string>("SELECT id FROM users WHERE role='super_admin' AND source='local' ORDER BY created, rowid LIMIT 1");
+
+    /** The email domains of people who have signed in with single sign-on, most used first. */
+    public string[] SsoDomainsSeen() => db.Rows("SELECT lower(substr(email, instr(email,'@')+1)) AS d, COUNT(*) AS n FROM users WHERE source='sso' AND instr(email,'@')>0 GROUP BY d ORDER BY n DESC, d LIMIT 20",
+        r => r.GetString(0)).Where(d => d.Length > 0).ToArray();
 
     /** Throttles by address: 60 attempts in 10 minutes. */
     long lastSweep;
@@ -122,21 +135,61 @@ sealed class Accounts(Db db, TokenService tokens)
     }
 
     public enum Check { Ok, Bad, Locked, Disabled, Pending, NoPassword }
-    /** Checks an email and password, counting wrong tries and locking the account after a few. */
-    public (Check Result, UserRow? User, long WaitSeconds) CheckLogin(string email, string pw)
+    // Wrong tries counted in memory per email and address, and per email for addresses with no account. Unknown emails are counted and locked
+    // exactly like real ones, so the answers never show which accounts exist. Guessing from one address only locks that address out.
+    sealed class Tries { public int N; public long Until, Last; }
+    readonly ConcurrentDictionary<string, Tries> pairTries = new(), ghostTries = new();
+    long lastTrySweep;
+    static long Wait(ConcurrentDictionary<string, Tries> d, string k, long now) => d.TryGetValue(k, out var t) && t.Until > now ? t.Until - now : 0;
+    static void Bump(ConcurrentDictionary<string, Tries> d, string k, long now, int limit, int secs)
     {
-        var u = ByEmail(email);
-        var now = UserRow.Now();
-        if (u is not null && u.LockedUntil > now) { VerifyPassword(null, pw); return (Check.Locked, u, u.LockedUntil - now); }
-        var ok = VerifyPassword(u?.PassHash, pw);
-        if (u is null) return (Check.Bad, null, 0);
-        if (!ok)
+        if (d.Count > 50_000 && !d.ContainsKey(k)) return; // the per-address throttle normally keeps this far smaller
+        var t = d.GetOrAdd(k, _ => new Tries());
+        lock (t)
         {
-            var failed = u.Failed + 1;
-            if (failed >= LockAfter) { db.Exec("UPDATE users SET failed=0, locked_until=$l WHERE id=$i", ("$l", now + LockSeconds), ("$i", u.Id)); Audit(u.Email, "locked", "Locked for 5 minutes after wrong passwords"); }
-            else db.Exec("UPDATE users SET failed=$f WHERE id=$i", ("$f", failed), ("$i", u.Id));
+            if (t.Until > 0 && t.Until <= now) { t.Until = 0; t.N = 0; }
+            if (now - t.Last > 3600) t.N = 0; // an hour without a wrong try starts the count again
+            t.Last = now;
+            if (++t.N >= limit) { t.N = 0; t.Until = now + secs; }
+        }
+    }
+    /** A new password clears the wrong tries counted for the account. */
+    public void ForgetTries(string email)
+    {
+        var key = email.Trim().ToLowerInvariant();
+        ghostTries.TryRemove(key, out _);
+        foreach (var k in pairTries.Keys) if (k.StartsWith(key + "|", StringComparison.Ordinal)) pairTries.TryRemove(k, out _);
+    }
+
+    /** Checks an email and password, counting wrong tries and locking after a few. */
+    public (Check Result, UserRow? User, long WaitSeconds) CheckLogin(string email, string pw, string ip)
+    {
+        var key = (email ?? "").Trim().ToLowerInvariant(); var pair = key + "|" + ip;
+        var u = ByEmail(key);
+        var now = UserRow.Now();
+        if (now - Interlocked.Exchange(ref lastTrySweep, now) > 60)
+            foreach (var d in new[] { pairTries, ghostTries })
+                foreach (var kv in d) if (kv.Value.Until <= now && now - kv.Value.Last > 3600) d.TryRemove(kv.Key, out _);
+        var wait = Math.Max(Wait(pairTries, pair, now), u is null ? Wait(ghostTries, key, now) : Math.Max(0, u.LockedUntil - now));
+        if (wait > 0) { VerifyPassword(null, pw); return (Check.Locked, u, wait); }
+        var ok = VerifyPassword(u?.PassHash, pw);
+        if (!ok || u is null)
+        {
+            Bump(pairTries, pair, now, LockAfter, LockSeconds);
+            if (u is null) Bump(ghostTries, key, now, AccountLockAfter, AccountLockSeconds);
+            else
+            {
+                var failed = u.Failed + 1;
+                if (failed >= AccountLockAfter) { db.Exec("UPDATE users SET failed=0, locked_until=$l WHERE id=$i", ("$l", now + AccountLockSeconds), ("$i", u.Id)); Audit(u.Email, "locked", "Locked for 15 minutes after wrong passwords from several places"); }
+                else db.Exec("UPDATE users SET failed=$f WHERE id=$i", ("$f", failed), ("$i", u.Id));
+            }
             return (Check.Bad, u, 0);
         }
+        pairTries.TryRemove(pair, out _);
+        if (u.Failed > 0) db.Exec("UPDATE users SET failed=0 WHERE id=$i", ("$i", u.Id));
+        // A hash made with fewer rounds is made again with today's count, now that the password is known.
+        if (u.PassHash!.Split('$') is [_, var its, _, _] && int.TryParse(its, out var n) && n < Iter)
+            db.Exec("UPDATE users SET pass_hash=$p WHERE id=$i", ("$p", HashPassword(pw)), ("$i", u.Id));
         if (u.Status == "pending") return (Check.Pending, u, 0);
         if (u.Status != "active") return (Check.Disabled, u, 0);
         return (Check.Ok, u, 0);

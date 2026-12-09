@@ -80,8 +80,8 @@
 
   /* ---------- PDF ---------- */
   async function readPdf(file) {
-    await loadScript('/vendor/pdf.min.js');
-    window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js';
+    if (!window.pdfjsLib) window.pdfjsLib = await import('/vendor/pdf.min.mjs');
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.mjs';
     let doc;
     try { doc = await window.pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false }).promise; }
     catch (e) { throw new Error(/password/i.test(e && e.message) ? 'That PDF is password protected. Remove the password and try again.' : 'That file could not be read as a PDF.'); }
