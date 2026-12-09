@@ -156,7 +156,7 @@
       const top = (rack.units - (d.position + units - 1)) * D.H;
       const h = units * D.H - 1;
       const ink = RB.inkOn(tpl.color);
-      const sel = ui.sel && ui.sel.type === 'device' && ui.sel.id === d.id;
+      const sel = (ui.sel && ui.sel.type === 'device' && ui.sel.id === d.id) || (RB.multiIds && RB.multiIds().includes(d.id));
       const labelW = D.label;
       const portsW = D.inner - labelW - Math.round(16 * o.zoom);
       const fs = Math.max(8, Math.min(12.5 * o.zoom, (h - 4) * 0.42));
@@ -188,8 +188,10 @@
   };
 
   /**
-   * Draw the patch cables of one rack. Each cable leaves its port sideways, runs to the vertical cable manager on that side of the
-   * rack (outside the U numbers), goes up or down inside it, and comes back along the row of the other port. Which side: the one the
+   * Draw the patch cables of one rack. Each cable drops from its port to the nearer top or bottom edge of its unit, runs along that
+   * edge to the vertical cable manager on that side of the rack (outside the U numbers), goes up or down inside it, and comes back
+   * along the edge of the other unit to the other port. Running along the edge keeps the unit's other ports in view. Cables that share
+   * an edge get lanes stepped away from the unit, the farthest port outermost, so the runs never cross each other's drops. Which side: the one the
    * switch (or other active device) end is nearer to; for a cable that leaves the rack, the side of its port. Several cables in one
    * manager get lanes side by side so they never lie on top of each other. Cables between two ports of one device just hang in a loop.
    */
@@ -209,25 +211,63 @@
     const portEls = {};
     rackEl.querySelectorAll('.port[data-d]').forEach((p) => { portEls[p.dataset.d + '|' + p.dataset.p] = p; });
     const pt = (el) => { const r = el.getBoundingClientRect(); return { x: (r.left + r.width / 2 - box.left) / scale, y: (r.top + r.height / 2 - box.top) / scale }; };
+    // A cable end: the port's centre, and the top and bottom edges of the unit it is in (where the cable runs to the manager).
+    const endOf = (el) => {
+      const p = pt(el), dv = el.closest('.dev');
+      if (!dv) return Object.assign(p, { dev: '', top: p.y, bottom: p.y });
+      const r = dv.getBoundingClientRect();
+      return Object.assign(p, { dev: dv.dataset.dev, top: (r.top - box.top) / scale, bottom: (r.bottom - box.top) / scale });
+    };
     const passes = (devId) => { const d = RB.get.device(devId); const t = d && RB.get.template(d.templateId); return !!(t && t.passthrough); };
     const topY = -D.cap + 3 * z;                       // where a cable that leaves the rack ends, at the top of its manager
     const done = new Set();
     const items = [];
+    const selDevs = new Set(RB.multiIds ? RB.multiIds() : []);
+    if (ui.sel && ui.sel.type === 'device') selDevs.add(ui.sel.id);
+    const selPort = ui.portSel ? ui.portSel.d + '|' + ui.portSel.p : '';
     RB.store.state.connections.forEach((c) => {
       const pa = portEls[c.a.d + '|' + c.a.p], pb = portEls[c.b.d + '|' + c.b.p];
       if ((!pa && !pb) || done.has(c.id)) return;
       done.add(c.id);
-      const A = pa ? pt(pa) : null, B = pb ? pt(pb) : null;
+      const A = pa ? endOf(pa) : null, B = pb ? endOf(pb) : null;
       const hot = !!(ui.traceSet && ui.traceSet.has(c.a.d + '|' + c.a.p) && ui.traceSet.has(c.b.d + '|' + c.b.p));
-      const it = { c, A, B, hot, color: RB.connColor(c) };
+      // In focus: on the traced run, on the selected port, or on a selected device. When anything is in focus, the other cables fade back.
+      const rel = hot || selDevs.has(c.a.d) || selDevs.has(c.b.d) || (!!selPort && (c.a.d + '|' + c.a.p === selPort || c.b.d + '|' + c.b.p === selPort));
+      const it = { c, A, B, hot, rel, color: RB.connColor(c) };
       if (A && B && c.a.d === c.b.d) it.loop = true;
       else {
         // The end that comes from a switch (or other active device) decides the side.
         const src = A && B ? (!passes(c.a.d) ? A : !passes(c.b.d) ? B : A) : (A || B);
         it.src = src; it.side = src.x < W / 2 ? 'L' : 'R';
-        it.y0 = Math.min(A ? A.y : topY, B ? B.y : topY); it.y1 = Math.max(A ? A.y : topY, B ? B.y : topY);
       }
       items.push(it);
+    });
+
+    // Where each end meets the edge of its unit: ports in the top part of a unit go up, the rest down (a 1U row hangs down).
+    // Ends on one edge of one unit share lanes: the port nearest the manager runs on the edge itself, farther ones a step further out.
+    const edges = {};
+    items.forEach((it) => {
+      if (it.loop) return;
+      [it.A, it.B].forEach((e) => {
+        if (!e) return;
+        e.up = e.dev && e.y < e.top + (e.bottom - e.top) * 0.35;
+        const k = it.side + '|' + e.dev + '|' + (e.up ? 't' : 'b') + '|' + (e.dev ? '' : e.y.toFixed(0));
+        (edges[k] = edges[k] || []).push(e);
+        e.toMgr = it.side === 'L' ? e.x : W - e.x;
+      });
+    });
+    Object.values(edges).forEach((list) => {
+      list.sort((p, q) => p.toMgr - q.toMgr);
+      const step = list.length > 1 ? Math.min(1.3 * z, 4 * z / (list.length - 1)) : 0;
+      list.forEach((e, i) => {
+        if (!e.dev) { e.ey = e.y; return; }
+        e.ey = e.up ? e.top - i * step : e.bottom + i * step;
+      });
+    });
+    items.forEach((it) => {
+      if (it.loop) return;
+      const ya = it.A ? it.A.ey : topY, yb = it.B ? it.B.ey : topY;
+      it.y0 = Math.min(ya, yb); it.y1 = Math.max(ya, yb);
     });
 
     // Lanes inside each manager: cables whose vertical runs overlap get different lanes.
@@ -289,15 +329,16 @@
       } else if (it.A && it.B) {
         // Out of the first port, into the manager, along it, and back to the other port. The end that is not the switch end comes second.
         const first = it.src === it.A ? it.A : it.B, second = first === it.A ? it.B : it.A;
-        d = rounded([first, { x: it.x, y: first.y }, { x: it.x, y: second.y }, second]);
+        d = rounded([first, { x: first.x, y: first.ey }, { x: it.x, y: first.ey }, { x: it.x, y: second.ey }, { x: second.x, y: second.ey }, second]);
       } else {
         const only = it.A || it.B;
-        d = rounded([only, { x: it.x, y: only.y }, { x: it.x, y: topY }]);
-        dots += '<circle cx="' + it.x.toFixed(1) + '" cy="' + topY.toFixed(1) + '" r="' + (1.7 * z).toFixed(1) + '" fill="' + esc(it.color) + '" class="cable-end"/>';
+        d = rounded([only, { x: only.x, y: only.ey }, { x: it.x, y: only.ey }, { x: it.x, y: topY }]);
+        dots += '<circle cx="' + it.x.toFixed(1) + '" cy="' + topY.toFixed(1) + '" r="' + (1.7 * z).toFixed(1) + '" fill="' + esc(it.color) + '" class="cable-end' + (it.rel ? ' is-rel' : '') + '"/>';
       }
-      paths += '<path d="' + d + '" stroke="' + esc(it.color) + '" class="cable' + (it.hot ? ' is-hot' : '') + '" style="stroke-width:' + leadW.toFixed(2) + 'px"/>';
+      paths += '<path d="' + d + '" stroke="' + esc(it.color) + '" class="cable' + (it.hot ? ' is-hot' : '') + (it.rel ? ' is-rel' : '') + '" style="stroke-width:' + leadW.toFixed(2) + 'px"/>';
     });
     svg.innerHTML = paths + dots;
+    svg.classList.toggle('has-focus', items.some((x) => x.rel));
   };
 
   /** Small preview of a rack for overview cards. */

@@ -15,9 +15,14 @@ builder.Services.AddHttpClient();
 builder.Services.AddResponseCompression(o => { o.EnableForHttps = true; o.MimeTypes = o.MimeTypes.Concat(new[] { "image/svg+xml", "application/javascript", "text/javascript", "text/css", "application/json" }); });
 builder.Services.Configure<ForwardedHeadersOptions>(o =>
 {
-    // The server only listens on the loopback address behind nginx, so the proxy's headers can be trusted.
     o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
     o.KnownIPNetworks.Clear(); o.KnownProxies.Clear();
+    // Only believed from a proxy on this machine or a private network, never from the internet. CommsAtlas:TrustedProxies narrows it.
+    var trusted = builder.Configuration["CommsAtlas:TrustedProxies"];
+    var nets = string.IsNullOrWhiteSpace(trusted) ? ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128", "fc00::/7",
+            "::ffff:10.0.0.0/104", "::ffff:172.16.0.0/108", "::ffff:192.168.0.0/112", "::ffff:127.0.0.0/104"]
+        : trusted.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries);
+    foreach (var n in nets) o.KnownIPNetworks.Add(System.Net.IPNetwork.Parse(n.Contains('/') ? n : n + (n.Contains(':') ? "/128" : "/32")));
 });
 var app = builder.Build();
 // The web app is inside the program file itself (embedded at build time). A wwwroot folder beside the program, when there is one
@@ -43,7 +48,7 @@ var tokens = new TokenService(Path.Combine(dataPath, "secret.key"));
 var accounts = new Accounts(db, tokens);
 var oidc = new OidcValidator(app.Services.GetRequiredService<IHttpClientFactory>());
 var connectors = new ConnectorStore(dataPath, tokens.Derive("connector-keys-v1"));
-var unifi = new UnifiConnector(app.Services.GetRequiredService<IHttpClientFactory>(), selfTest);
+var unifi = new UnifiConnector(selfTest);
 var json = new JsonSerializerOptions { WriteIndented = false };
 var imported = store.ImportLegacy(dataPath);
 if (imported > 0) app.Logger.LogInformation("Imported {N} workspace(s) from the older file store into the database", imported);
@@ -123,6 +128,9 @@ Caller? Who(HttpContext ctx)
     return auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? accounts.Resolve(auth[7..].Trim()) : null;
 }
 static int Rank(string role) => Accounts.Rank(role);
+// A UniFi connector shows every site its key can see, so someone limited to some tenants may not use one.
+IResult? DenyConnectors(Caller? c, int need) => Deny(c, need) ?? (Rank(c!.Role) < 4 && c.Tenants is not null
+    ? Results.Json(new { error = "Connectors are for people who can see every tenant." }, statusCode: 403) : null);
 IResult? Deny(Caller? c, int need, string? tenant = null)
 {
     if (c is null) return Results.Json(new { error = "Sign in first." }, statusCode: 401);
@@ -196,15 +204,25 @@ app.MapPut("/api/v1/tenants/{tenant}/workspace", async (HttpContext ctx, string 
     // The saved version the sender started from is required, so a stale save is always noticed (a missing or non-numeric one is refused).
     if (body["rev"] is not JsonValue rv || !rv.TryGetValue<long>(out var baseRev))
         return Results.Json(new { error = "Send { rev, workspace } with the number of the version you started from." }, statusCode: 400);
-    var result = await store.Write(tenant, ws, baseRev, c!.Name);
+    if (Scope.BadId(ws) is { } bad) return Results.Json(new { error = "Not saved: " + bad + "." }, statusCode: 400);
+    // The browser hides what a level can not do; this is where it is enforced. A Technician's save is applied only as far as the level allows.
+    var dropped = 0;
+    if (Rank(c!.Role) < 3)
+    {
+        var stored = store.Read(tenant);
+        if (stored is null) return Results.Json(new { error = "Your level can not create the records of a tenant." }, statusCode: 403);
+        (ws, dropped) = Scope.Technician(stored.Workspace, ws, c.Name);
+    }
+    var result = await store.Write(tenant, ws, baseRev, c.Name);
     if (result.Conflict) return Results.Json(new { error = "Someone else saved first.", rev = result.Rev }, statusCode: 409);
-    return Results.Json(new { rev = result.Rev });
+    if (dropped > 0) accounts.Audit(c.Name, "save-limited", $"{tenant}: {dropped} change(s) above the person's level were left out");
+    return Results.Json(new { rev = result.Rev, dropped });
 });
 
 /* ---------------- floor plan pictures: stored per tenant, shown only to people who may open that tenant ---------------- */
 app.MapPost("/api/v1/tenants/{tenant}/plans", async (HttpContext ctx, string tenant) =>
 {
-    var c = Who(ctx); if (Deny(c, 2, tenant) is { } d) return d;
+    var c = Who(ctx); if (Deny(c, 3, tenant) is { } d) return d;
     if (ctx.Request.ContentLength > WorkspaceStore.MaxPlanBytes) return Results.Json(new { error = "That picture is too large (the limit is 12 MB)." }, statusCode: 413);
     using var ms = new MemoryStream();
     try { await ctx.Request.Body.CopyToAsync(ms); }
@@ -237,12 +255,12 @@ app.MapGet("/api/v1/tenants/{tenant}/plans/{id}", (HttpContext ctx, string tenan
    the app then shows what was found and merges the chosen sites into the records. */
 app.MapGet("/api/v1/connectors", (HttpContext ctx) =>
 {
-    var c = Who(ctx); if (Deny(c, 3) is { } d) return d;
+    var c = Who(ctx); if (DenyConnectors(c, 3) is { } d) return d;
     return Results.Json(new { types = UnifiConnector.Types, connectors = connectors.List().Select(ConnectorStore.Public) });
 });
 app.MapPut("/api/v1/connectors", async (HttpContext ctx) =>
 {
-    var c = Who(ctx); if (Deny(c, 4) is { } d) return d;
+    var c = Who(ctx); if (DenyConnectors(c, 4) is { } d) return d;
     var b = await Body(ctx);
     if (b is null) return Results.Json(new { error = "Send the connector's settings as JSON." }, statusCode: 400);
     try
@@ -253,15 +271,91 @@ app.MapPut("/api/v1/connectors", async (HttpContext ctx) =>
     }
     catch (ConnectorException e) { return Results.Json(new { error = e.Message }, statusCode: 400); }
 });
+// UniFi equipment specs from techspecs.ui.com for one model (rack units, power, PoE, ports, size). Anyone signed in may ask.
+var techSpecs = new TechSpecs(db);
+app.MapGet("/api/v1/unifi/specs", async (HttpContext ctx, string? model) =>
+{
+    var c = Who(ctx); if (Deny(c, 1) is { } d) return d;
+    if (string.IsNullOrWhiteSpace(model) || model.Length > 80) return Results.Json(new { error = "Say which UniFi model, for example USW-Pro-24-PoE." }, statusCode: 400);
+    try
+    {
+        var specs = await techSpecs.Lookup(model, ctx.RequestAborted);
+        return specs is null
+            ? Results.Json(new { error = "techspecs.ui.com has no page for " + model + ".", search = TechSpecs.Host }, statusCode: 404)
+            : Results.Json(specs);
+    }
+    catch (Exception e) when (e is HttpRequestException or TaskCanceledException or ConnectorException)
+    {
+        return Results.Json(new { error = "Could not reach techspecs.ui.com from the server. Try again later." }, statusCode: 502);
+    }
+});
+// Non-UniFi equipment from the NetBox community device-type library (makers, their models, one model's ports, power and weight).
+// For Build a device, so Editors and up.
+var deviceLib = new DeviceLibrary(db);
+async Task<IResult> Lib(HttpContext ctx, Func<Task<IResult>> run)
+{
+    var c = Who(ctx); if (Deny(c, 3) is { } d) return d;
+    try { return await run(); }
+    catch (Exception e) when (e is HttpRequestException or TaskCanceledException or ConnectorException or System.Text.Json.JsonException)
+    {
+        return Results.Json(new { error = e is ConnectorException ? e.Message : "Could not read the device library on GitHub from the server. Try again later." }, statusCode: 502);
+    }
+}
+// Typed as Func<…, Task<IResult>>: a bare (HttpContext) => Task lambda binds to MapGet's RequestDelegate overload, which throws the
+// result away (an empty 200, sign-in check included).
+app.MapGet("/api/v1/devicelib/makers", (Func<HttpContext, Task<IResult>>)(ctx => Lib(ctx, async () => Results.Json(new { makers = await deviceLib.Makers(ctx.RequestAborted), source = DeviceLibrary.Home }))));
+app.MapGet("/api/v1/devicelib/models", (HttpContext ctx, string? maker) => Lib(ctx, async () =>
+{
+    if (string.IsNullOrWhiteSpace(maker) || maker.Length > 120) return Results.Json(new { error = "Say which maker." }, statusCode: 400);
+    var list = await deviceLib.Models(maker, ctx.RequestAborted);
+    return list is null ? Results.Json(new { error = "The device library has no maker called " + maker + "." }, statusCode: 404)
+        : Results.Json(new { models = list.Select(m => new { file = m.File, name = m.Name }) });
+}));
+app.MapGet("/api/v1/devicelib/device", (HttpContext ctx, string? maker, string? file) => Lib(ctx, async () =>
+{
+    if (string.IsNullOrWhiteSpace(maker) || string.IsNullOrWhiteSpace(file) || maker.Length > 120 || file.Length > 200) return Results.Json(new { error = "Say which maker and model." }, statusCode: 400);
+    var dev = await deviceLib.Device(maker, file, ctx.RequestAborted);
+    return dev is null ? Results.Json(new { error = "That model is not in the device library." }, statusCode: 404) : Results.Json(dev);
+}));
+// Check an API key before it is saved: the same quick, read-only listing as Test, on settings that are not stored. With an id and no key,
+// the stored key of that connector is used, but only for that connector's own type and address, so a saved key is never sent somewhere new.
+// The key is never kept or returned.
+app.MapPost("/api/v1/connectors/check-key", async (HttpContext ctx) =>
+{
+    var c = Who(ctx); if (DenyConnectors(c, 4) is { } d) return d;
+    var b = await Body(ctx);
+    if (b is null) return Results.Json(new { error = "Send the connector's settings as JSON." }, statusCode: 400);
+    var type = Str(b, "type"); var url = Str(b, "url").Trim().TrimEnd('/');
+    var key = System.Text.RegularExpressions.Regex.Replace(Str(b, "apiKey"), @"\s+", "").Trim('"', '\'');
+    try
+    {
+        unifi.CheckSettings(type, url);
+        if (key.Length == 0 && Str(b, "id") is { Length: > 0 } cid && connectors.Get(cid) is { } stored && stored.Type == type
+            && (type == "unifi-cloud" || string.Equals(stored.Url.Trim().TrimEnd('/'), url, StringComparison.OrdinalIgnoreCase))) key = connectors.KeyOf(stored);
+        if (key.Length < 8) return Results.Json(new { ok = false, error = "Paste the API key." }, statusCode: 400);
+        if (key.Length > 1024 || key.Any(char.IsControl)) return Results.Json(new { ok = false, error = "That doesn't look like an API key." }, statusCode: 400);
+        var selfSigned = b["allowSelfSigned"] is JsonValue sv && sv.TryGetValue<bool>(out var flag) && flag;
+        var temp = new Connector("check", "Key check", type, type == "unifi-cloud" ? "" : url, "", selfSigned, "", "", c!.Name, DateTimeOffset.UtcNow, "", false, null);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted); cts.CancelAfter(TimeSpan.FromSeconds(90));
+        var got = await unifi.Pull(temp, key, true, cts.Token);
+        return Results.Json(new { ok = true, siteCount = got["siteCount"]?.GetValue<int>() ?? 0, deviceCount = got["deviceCount"]?.GetValue<int>() ?? 0,
+            keyHint = "…" + key[^4..], diagnostics = got["diagnostics"] });
+    }
+    catch (ConnectorException e) { return Results.Json(new { ok = false, error = e.Message }); }
+    catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested)
+    {
+        return Results.Json(new { ok = false, error = "UniFi did not answer within 90 seconds." });
+    }
+});
 app.MapDelete("/api/v1/connectors/{id}", (HttpContext ctx, string id) =>
 {
-    var c = Who(ctx); if (Deny(c, 4) is { } d) return d;
+    var c = Who(ctx); if (DenyConnectors(c, 4) is { } d) return d;
     return connectors.Delete(id) ? Results.Json(new { deleted = id }) : Results.Json(new { error = "No such connector." }, statusCode: 404);
 });
 var pullJobs = new System.Collections.Concurrent.ConcurrentDictionary<string, PullJob>();
 app.MapGet("/api/v1/connector-jobs/{job}", (HttpContext ctx, string job) =>
 {
-    var c = Who(ctx); if (Deny(c, 3) is { } d) return d;
+    var c = Who(ctx); if (DenyConnectors(c, 3) is { } d) return d;
     if (!pullJobs.TryGetValue(job, out var j)) return Results.Json(new { error = "No such pull (it may have finished a while ago)." }, statusCode: 404);
     var secs = Math.Round((DateTime.UtcNow - j.Started).TotalSeconds, 1);
     if (!j.Done) return Results.Json(new { state = "running", stage = j.Stage, secs });
@@ -272,7 +366,7 @@ app.MapPost("/api/v1/connectors/{id}/{action}", async (HttpContext ctx, string i
 {
     var c = Who(ctx);
     if (action is not ("test" or "pull" or "pull-start")) return Results.Json(new { error = "Use test, pull or pull-start." }, statusCode: 404);
-    if (Deny(c, action == "test" ? 4 : 3) is { } d) return d;
+    if (DenyConnectors(c, action == "test" ? 4 : 3) is { } d) return d;
     var con = connectors.Get(id);
     if (con is null) return Results.Json(new { error = "No such connector." }, statusCode: 404);
     if (action == "pull-start")
@@ -454,7 +548,7 @@ class ConnectorStore(string root, byte[] key)
 }
 
 /** UniFi: Site Manager in the cloud (api.ui.com) or a UniFi Network console on site (its Integration API), both with an X-API-KEY. */
-partial class UnifiConnector(IHttpClientFactory http, bool allowHttp)
+partial class UnifiConnector(bool allowHttp)
 {
     public static readonly object[] Types =
     {
@@ -471,14 +565,7 @@ partial class UnifiConnector(IHttpClientFactory http, bool allowHttp)
             throw new ConnectorException("Give the console's https address, for example https://192.168.1.1");
     }
 
-    HttpClient Client(Connector c)
-    {
-        var hc = c.Type == "unifi-local" && c.AllowSelfSigned
-            ? new HttpClient(new HttpClientHandler { ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator })
-            : http.CreateClient();
-        hc.Timeout = TimeSpan.FromSeconds(30);
-        return hc;
-    }
+    static HttpClient Client(Connector c) => ReadOnlyHandler.Client(c.Type == "unifi-local" && c.AllowSelfSigned);
 
     static string Str(JsonNode? n) => n is null ? "" : n is JsonValue v && v.TryGetValue<string>(out var s) ? s : n.ToString();
     static bool Has(JsonNode? n, string name) => n switch
@@ -1097,9 +1184,9 @@ static class SelfTest
             Check("two-step set-up gives a key and an otpauth link", secret.Length == 32 && (r.Body?["uri"]?.ToString() ?? "").StartsWith("otpauth://totp/"), r.Text);
             var t0 = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30;
             Check("the code maths matches RFC 6238 (SHA-1 test vector)", Accounts.Code(Encoding.ASCII.GetBytes("12345678901234567890"), 59 / 30) == "287082");
-            r = await Call(HttpMethod.Post, "/api/v1/auth/2fa/enable", boss, new JsonObject { ["secret"] = secret, ["code"] = "000000" });
+            r = await Call(HttpMethod.Post, "/api/v1/auth/2fa/enable", boss, new JsonObject { ["secret"] = secret, ["code"] = "000000", ["password"] = "Correct-horse-9" });
             Check("a wrong code does not turn two-step on", r.Code == 400, r.Code.ToString());
-            r = await Call(HttpMethod.Post, "/api/v1/auth/2fa/enable", boss, new JsonObject { ["secret"] = secret, ["code"] = Accounts.Code(Accounts.UnBase32(secret), t0) });
+            r = await Call(HttpMethod.Post, "/api/v1/auth/2fa/enable", boss, new JsonObject { ["secret"] = secret, ["code"] = Accounts.Code(Accounts.UnBase32(secret), t0), ["password"] = "Correct-horse-9" });
             var recovery = (r.Body?["recovery"] as JsonArray)?.Select(x => x!.ToString()).ToArray() ?? [];
             Check("the right code turns it on and gives 8 recovery codes", r.Code == 200 && recovery.Length == 8, r.Text);
             r = await Call(HttpMethod.Post, "/api/v1/auth/login", null, new JsonObject { ["email"] = "boss@example.com", ["password"] = "Correct-horse-9" });
@@ -1107,7 +1194,7 @@ static class SelfTest
             Check("sign-in now asks for a code", r.Body?["step"]?.ToString() == "code" && r.Body?["token"] is null, r.Text);
             r = await Call(HttpMethod.Post, "/api/v1/auth/step", null, new JsonObject { ["ticket"] = ticket, ["code"] = "000000" });
             Check("a wrong code is refused", r.Code == 401, r.Code.ToString());
-            r = await Call(HttpMethod.Post, "/api/v1/auth/step", null, new JsonObject { ["ticket"] = ticket, ["code"] = Accounts.Code(Accounts.UnBase32(secret), t0) });
+            r = await Call(HttpMethod.Post, "/api/v1/auth/step", null, new JsonObject { ["ticket"] = ticket, ["code"] = Accounts.Code(Accounts.UnBase32(secret), t0), ["password"] = "Correct-horse-9" });
             Check("a code cannot be used twice (replay)", r.Code == 401, r.Code.ToString());
             r = await Call(HttpMethod.Post, "/api/v1/auth/step", null, new JsonObject { ["ticket"] = ticket, ["code"] = Accounts.Code(Accounts.UnBase32(secret), t0 + 1) });
             Check("the next code signs in", r.Code == 200 && (r.Body?["token"]?.ToString() ?? "").StartsWith("cas_"), r.Text);
@@ -1273,6 +1360,23 @@ static class SelfTest
             }
             catch (Exception e) when (e is HttpRequestException or IOException) { refusedBig = true; }
             Check("a picture over the size limit is refused (413, or the connection is closed)", refusedBig, bigCode.ToString());
+            /* levels are enforced on the server: a Technician's hand-made save changes only cables and field details */
+            var tech = As("technician");
+            var full = JsonNode.Parse("""{ "workspace": "Levels", "sites": [{ "id": "s1", "name": "Site" }], "floors": [], "rooms": [], "racks": [{ "id": "k1", "name": "RK01" }], "templates": [], "devices": [{ "id": "d1", "name": "SW1", "rackId": "k1", "ip": "" }, { "id": "d2", "name": "SW2", "rackId": "k1" }], "connections": [], "vlans": [], "wlans": [], "history": [] }""")!;
+            r = await Call(HttpMethod.Put, "/api/v1/tenants/" + tid + "/workspace", editor, new JsonObject { ["rev"] = 1, ["workspace"] = full.DeepClone() });
+            var sneaky = (JsonObject)full.DeepClone();
+            sneaky["sites"] = new JsonArray(); sneaky["workspace"] = "Taken over";
+            sneaky["devices"] = JsonNode.Parse("""[{ "id": "d1", "name": "Renamed", "rackId": "k1", "ip": "10.0.0.9" }, { "id": "dNew", "name": "Added", "rackId": "k1" }]""");
+            sneaky["connections"] = JsonNode.Parse("""[{ "id": "c1", "a": { "d": "d1", "p": "1" }, "b": { "d": "d2", "p": "1" } }]""");
+            r = await Call(HttpMethod.Put, "/api/v1/tenants/" + tid + "/workspace", tech, new JsonObject { ["rev"] = 2, ["workspace"] = sneaky });
+            Check("a Technician's save is accepted, with the changes above their level counted", r.Code == 200 && r.Body?["dropped"]?.GetValue<int>() > 0, r.Text);
+            r = await Call(HttpMethod.Get, "/api/v1/tenants/" + tid + "/workspace", editor);
+            var after = r.Body?["workspace"];
+            Check("…their IP change and cable are kept", after?["devices"]?[0]?["ip"]?.ToString() == "10.0.0.9" && (after?["connections"] as JsonArray)?.Count == 1, r.Text);
+            Check("…but sites, names, and the device list are as they were", (after?["sites"] as JsonArray)?.Count == 1 && after?["workspace"]?.ToString() == "Levels" && after?["devices"]?[0]?["name"]?.ToString() == "SW1" && (after?["devices"] as JsonArray)?.Count == 2 && after?["devices"]?[1]?["id"]?.ToString() == "d2", r.Text);
+            var crafted = (JsonObject)full.DeepClone(); crafted["racks"] = JsonNode.Parse("""[{ "id": "k1\"><img>", "name": "x" }]""");
+            r = await Call(HttpMethod.Put, "/api/v1/tenants/" + tid + "/workspace", editor, new JsonObject { ["rev"] = 3, ["workspace"] = crafted });
+            Check("an id with markup in it is refused → 400", r.Code == 400, r.Code.ToString());
             r = await Call(HttpMethod.Delete, "/api/v1/tenants/" + tid, admin);
             Check("an Admin cannot remove a tenant → 403", r.Code == 403, r.Code.ToString());
             r = await Call(HttpMethod.Delete, "/api/v1/tenants/" + tid, boss);
@@ -1296,6 +1400,53 @@ static class SelfTest
             r = await Call(HttpMethod.Get, "/api/v1/connectors", editor);
             Check("the key is never sent back", r.Code == 200 && (r.Body?["connectors"] as JsonArray)?.Count == 1 && !r.Text.Contains(UnifiKey), r.Text);
             Check("the key is encrypted on disk", !File.ReadAllText(Path.Combine(dataPath, "connectors.json")).Contains(UnifiKey));
+            // techspecs.ui.com: model names to page addresses, and the spec table read out of a page (no network needed).
+            Check("a UniFi model gives its techspecs address", TechSpecs.Slugs("USW Pro 24 PoE")[0] == "usw-pro-24-poe" && TechSpecs.Slugs("../../etc/passwd")[0] == "etc-passwd" && TechSpecs.Slugs("UDM-Pro").Contains("udm-pro"), string.Join(",", TechSpecs.Slugs("USW Pro 24 PoE")));
+            var tsPage = "<html><script id=\"__NEXT_DATA__\" type=\"application/json\">" + new JsonObject
+            {
+                ["props"] = new JsonObject
+                {
+                    ["product"] = new JsonObject { ["__typename"] = "StorefrontProduct", ["title"] = "Switch Pro 24 PoE", ["variants"] = new JsonArray(new JsonObject { ["__typename"] = "StorefrontProductVariant", ["sku"] = "USW-Pro-24-POE" }) },
+                    ["specs"] = new JsonArray(new JsonObject
+                    {
+                        ["__typename"] = "SpecificationEntitySection", ["section"] = new JsonObject { ["label"] = "Overview" },
+                        ["features"] = new JsonArray(
+                            new JsonObject { ["__typename"] = "SpecificationEntitySectionFeatureEntryText", ["value"] = "Rack mount (1U)", ["feature"] = new JsonObject { ["id"] = "f1", ["label"] = "Form Factor" } },
+                            new JsonObject { ["__typename"] = "SpecificationEntitySectionFeatureEntryText", ["value"] = "400W", ["feature"] = new JsonObject { ["id"] = "f2", ["label"] = "Max. PoE Output" } },
+                            new JsonObject { ["__typename"] = "SpecificationEntitySectionFeatureEntryText", ["value"] = "(24)", ["feature"] = new JsonObject { ["id"] = "f4", ["label"] = "1 GbE RJ45", ["parentId"] = "f3" } },
+                            new JsonObject { ["__typename"] = "SpecificationEntitySectionFeatureEntryFlag", ["flag"] = "True", ["feature"] = new JsonObject { ["id"] = "f3", ["label"] = "Port Layout" } }),
+                    }),
+                },
+            }.ToJsonString() + "</script></html>";
+            var tsp = TechSpecs.Parse(tsPage, "https://techspecs.ui.com/unifi/switching/usw-pro-24-poe");
+            Check("a techspecs page gives the model's rack units, PoE budget, ports and title",
+                tsp?["facts"]?["rackUnits"]?.GetValue<int>() == 1 && tsp?["facts"]?["poeBudget"]?.ToString() == "400W" && tsp?["title"]?.ToString() == "Switch Pro 24 PoE"
+                && tsp?["sku"]?.ToString() == "USW-Pro-24-POE" && (tsp?["facts"]?["ports"]?.ToString() ?? "").Contains("1 GbE RJ45"), tsp?.ToJsonString() ?? "null");
+            Check("a page with no spec table gives nothing", TechSpecs.Parse("<html>moved</html>", "x") is null, "");
+            r = await Call(HttpMethod.Get, "/api/v1/unifi/specs?model=" + Uri.EscapeDataString("USW-Pro-24-PoE"));
+            Check("tech specs need a sign-in", r.Code == 401, r.Code.ToString());
+            r = await Call(HttpMethod.Get, "/api/v1/unifi/specs", viewer);
+            Check("tech specs without a model are refused", r.Code == 400, r.Code.ToString());
+            {
+                var doc = DeviceLibrary.Yaml("---\nmanufacturer: Dell\nmodel: 'PowerEdge R650'\nu_height: 1\ncomments: |\n  [Specsheet](x)\n  more: text\ninterfaces:\n  - name: Gig-E 1\n    type: 1000base-t\n  - name: iDRAC9\n    type: 1000base-t\n    mgmt_only: true\npower-ports:\n  - name: PSU1\n    type: iec-60320-c14\n    maximum_draw: 800\n");
+                Check("the device library's YAML is read (values, quotes, a comments block, lists of ports)",
+                    doc.Top["model"] == "PowerEdge R650" && doc.Top["u_height"] == "1" && !doc.Top.ContainsKey("more") && doc.Lists["interfaces"].Count == 2
+                    && doc.Lists["interfaces"][1]["mgmt_only"] == "true" && doc.Lists["power-ports"][0]["maximum_draw"] == "800", string.Join(",", doc.Top.Keys));
+                Check("library port types map to CommsAtlas ones",
+                    DeviceLibrary.PortType("1000base-t") == "RJ45" && DeviceLibrary.PortType("10gbase-x-sfpp") == "SFP+" && DeviceLibrary.PortType("25gbase-x-sfp28") == "SFP28"
+                    && DeviceLibrary.PortType("1000base-x-sfp") == "SFP" && DeviceLibrary.PortType("100gbase-x-qsfp28") == "QSFP" && DeviceLibrary.PortType("lc-apc") == "LC"
+                    && DeviceLibrary.PortType("8p8c") == "RJ45" && DeviceLibrary.PortType("virtual") is null && DeviceLibrary.PortType("ieee802.11ax") is null);
+            }
+            r = await Call(HttpMethod.Get, "/api/v1/devicelib/makers", viewer);
+            Check("the device library is for Editors and up", r.Code == 403, r.Code.ToString());
+            r = await Call(HttpMethod.Post, "/api/v1/connectors/check-key", editor, new JsonObject { ["type"] = "unifi-local", ["url"] = url + "/_selftest/unifi", ["apiKey"] = UnifiKey });
+            Check("an Editor can't check a key → 403", r.Code == 403, r.Code.ToString());
+            r = await Call(HttpMethod.Post, "/api/v1/connectors/check-key", admin, new JsonObject { ["type"] = "unifi-local", ["url"] = url + "/_selftest/unifi", ["apiKey"] = UnifiKey });
+            Check("a working key is confirmed without saving it", r.Code == 200 && r.Body?["ok"]?.GetValue<bool>() == true && r.Body?["siteCount"]?.GetValue<int>() == 1 && !r.Text.Contains(UnifiKey), r.Text);
+            r = await Call(HttpMethod.Post, "/api/v1/connectors/check-key", admin, new JsonObject { ["type"] = "unifi-local", ["url"] = url + "/_selftest/unifi", ["apiKey"] = "wrong-key-wrong-key" });
+            Check("a refused key is reported", r.Code == 200 && r.Body?["ok"]?.GetValue<bool>() == false && (r.Body?["error"]?.ToString() ?? "").Contains("refused"), r.Text);
+            r = await Call(HttpMethod.Post, "/api/v1/connectors/check-key", admin, new JsonObject { ["id"] = id, ["type"] = "unifi-local", ["url"] = url + "/_selftest/other" });
+            Check("a stored key is not tried against a different address", r.Code == 400, r.Text);
             r = await Call(HttpMethod.Post, "/api/v1/connectors/" + id + "/test", editor);
             Check("an Editor can't test → 403", r.Code == 403, r.Code.ToString());
             r = await Call(HttpMethod.Post, "/api/v1/connectors/" + id + "/test", admin);
@@ -1343,6 +1494,22 @@ static class SelfTest
 
             r = await Call(HttpMethod.Get, "/api/v1/nothing-here", admin);
             Check("an unknown API address → 404", r.Code == 404, r.Code.ToString());
+            var primary = accounts.PrimaryId()!;
+            r = await Call(HttpMethod.Delete, "/api/v1/users/" + primary, As("super_admin"));
+            Check("the main Super Admin can not be removed", r.Code == 403, r.Code + " " + r.Text);
+            var limited = accounts.Create("limited@example.com", "Lim", "editor", "Correct-horse-9", tenants: ["default"]);
+            r = await Call(HttpMethod.Get, "/api/v1/connectors", accounts.Issue(limited, "127.0.0.1", "selftest").Token);
+            Check("someone limited to some tenants can not use connectors", r.Code == 403, r.Code.ToString());
+            /* sign-in hardening */
+            r = await Call(HttpMethod.Post, "/api/v1/auth/sso/nonce", null, new JsonObject());
+            Check("single sign-on starts with a one-time code from the server", r.Code == 200 && r.Body?["nonce"]?.ToString().Length >= 20, r.Text);
+            for (var i = 0; i < 5; i++) await Call(HttpMethod.Post, "/api/v1/auth/login", null, new JsonObject { ["email"] = "nobody@example.com", ["password"] = "wrong-password-1" });
+            r = await Call(HttpMethod.Post, "/api/v1/auth/login", null, new JsonObject { ["email"] = "nobody@example.com", ["password"] = "wrong-password-1" });
+            Check("an unknown email locks like a real one → 429", r.Code == 429, r.Code.ToString());
+            var wrote = false;
+            try { using var ro = ReadOnlyHandler.Client(false); await ro.PostAsync("http://127.0.0.1:9/x", null); wrote = true; }
+            catch (ConnectorException) { }
+            Check("a write towards UniFi is refused before it is sent", !wrote);
             r = await Call(HttpMethod.Post, "/api/v1/auth/sso", null, new JsonObject { ["provider"] = "nope", ["id_token"] = "not.a.token" });
             Check("a bad single sign-on request is refused", r.Code == 400, r.Code + " " + r.Text);
             r = await Call(HttpMethod.Get, "/config.js");

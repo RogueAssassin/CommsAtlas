@@ -14,6 +14,9 @@ static class AuthApi
     static string Ip(HttpContext c) => c.Connection.RemoteIpAddress?.ToString() ?? "";
     static string Agent(HttpContext c) => c.Request.Headers.UserAgent.ToString();
 
+    static string[] DomainList(JsonObject p) => System.Text.RegularExpressions.Regex.Split(Str(p, "domains"), @"[\s,;]+")
+        .Select(x => x.Trim().TrimStart('@').ToLowerInvariant()).Where(x => x.Length > 0).Distinct().ToArray();
+
     public static void Map(WebApplication app, Accounts acc, TokenService tokens, OidcValidator oidc, WorkspaceStore store, Db db, string appName, string build)
     {
         Caller? Who(HttpContext ctx)
@@ -50,8 +53,12 @@ static class AuthApi
         app.MapGet("/api/v1/auth/state", () =>
         {
             var p = acc.Policy();
-            var providers = acc.Providers().OfType<JsonObject>().Where(OidcValidator.Usable).Select(x => new
+            // domains: the sign-in page sends an address from one of these straight to its provider. When the only provider has none set,
+            // the domains of people who have already signed in with single sign-on are used.
+            var usable = acc.Providers().OfType<JsonObject>().Where(OidcValidator.Usable).ToList();
+            var providers = usable.Select(x => new
             {
+                domains = usable.Count == 1 && DomainList(x).Length == 0 ? acc.SsoDomainsSeen() : DomainList(x),
                 id = Str(x, "id"), name = Str(x, "name"), preset = Str(x, "preset"), issuer = Str(x, "issuer"), clientId = Str(x, "clientId"),
                 scopes = Str(x, "scopes") is { Length: > 0 } s ? s : "openid profile email", flow = Str(x, "flow") == "id_token" ? "id_token" : "code",
             });
@@ -76,7 +83,7 @@ static class AuthApi
         {
             if (!acc.IpAllowed(Ip(ctx))) return Err("Too many tries. Wait a few minutes.", 429);
             var b = await Body(ctx);
-            var (res, u, wait) = acc.CheckLogin(Str(b, "email"), Str(b, "password"));
+            var (res, u, wait) = acc.CheckLogin(Str(b, "email"), Str(b, "password"), Ip(ctx));
             switch (res)
             {
                 case Accounts.Check.Locked: return Err($"Too many wrong tries. Try again in {Math.Max(1, (wait + 59) / 60)} minute(s).", 429);
@@ -134,11 +141,27 @@ static class AuthApi
             if (!Accounts.ValidEmail(email)) return Err("Enter a valid email address.");
             if (name.Length == 0) return Err("Enter your name.");
             if (Accounts.PasswordProblem(pw, email) is { } pm) return Err(pm);
+            if (acc.Providers().OfType<JsonObject>().Where(OidcValidator.Usable).FirstOrDefault(x => DomainList(x).Contains(email[(email.LastIndexOf('@') + 1)..])) is { } sp)
+                return Err($"Addresses on that domain sign in with {Str(sp, "name")}. Use that button on the login page instead.", 409);
             if (acc.ByEmail(email) is not null) return Err("There is already an account for that email address. Sign in instead.", 409);
             var status = p.Signup == "open" ? "active" : "pending";
             var u = acc.Create(email, name, "viewer", pw, status, "signup"); // nobody has proved they own this address
             acc.Audit(u.Email, "sign-up", status == "pending" ? "Waiting for approval" : "Account opened");
             return Results.Json(new { status, message = status == "pending" ? "Thanks. An Admin needs to approve your account before you can sign in." : "Your account is ready. Sign in." });
+        });
+
+        // Each single sign-on starts with a one-time code from here. The identity token must carry it, and it works once, within ten minutes,
+        // so a token copied from an earlier sign-in (a log, a shared screen) can not be replayed to get in.
+        var ssoNonces = new System.Collections.Concurrent.ConcurrentDictionary<string, long>();
+        app.MapPost("/api/v1/auth/sso/nonce", (HttpContext ctx) =>
+        {
+            if (!acc.IpAllowed(Ip(ctx))) return Err("Too many tries. Wait a few minutes.", 429);
+            var now = UserRow.Now();
+            foreach (var kv in ssoNonces) if (kv.Value < now) ssoNonces.TryRemove(kv.Key, out _);
+            if (ssoNonces.Count > 5000) return Err("Too many sign-ins are under way. Wait a minute.", 429);
+            var n = Cfg.ToB64u(System.Security.Cryptography.RandomNumberGenerator.GetBytes(18));
+            ssoNonces[n] = now + 600;
+            return Results.Json(new { nonce = n });
         });
 
         app.MapPost("/api/v1/auth/sso", async (HttpContext ctx) =>
@@ -149,10 +172,22 @@ static class AuthApi
             var prov = acc.Providers().OfType<JsonObject>().FirstOrDefault(x => Str(x, "id") == id);
             if (prov is null || idt.Length == 0) return Err("Choose a sign-in provider.");
             if (!acc.AnyUsers()) return Err("Finish first-time setup (create the first Super Admin) before using single sign-on.", 409);
+            var nonce = Str(b, "nonce");
+            if (nonce.Length == 0 || !ssoNonces.TryRemove(nonce, out var nonceEnds) || nonceEnds < UserRow.Now())
+                return Err("That sign-in has expired or was already used. Sign in again.", 401);
             SsoResult who;
-            try { who = await oidc.Check(idt, prov, Str(b, "nonce")); } catch (OidcException e) { return Err(e.Message, 401); }
+            try { who = await oidc.Check(idt, prov, nonce); } catch (OidcException e) { return Err(e.Message, 401); }
             var fallback = Str(prov, "defaultRole") is "technician" or "editor" ? Str(prov, "defaultRole") : "viewer";
-            var u = acc.ByEmail(who.Email);
+            // People are matched on the provider's own id for them first, so a renamed or reused email address can not take over someone else's
+            // account. The email is used the first time (and for accounts made earlier), then the two are linked.
+            var subKey = who.Subject.Length > 0 ? "sso-sub:" + id + ":" + who.Subject : null;
+            var u = subKey is not null && db.Setting(subKey) is { } boundId ? acc.ById(boundId) : null;
+            if (u is null)
+            {
+                u = acc.ByEmail(who.Email);
+                if (u is not null && subKey is not null && db.Setting("sso-user:" + u.Id) is { } linked && linked.StartsWith("sso-sub:" + id + ":") && linked != subKey)
+                    return Err(who.Email + " is linked to a different " + (Str(prov, "name") is { Length: > 0 } pn ? pn : "single sign-on") + " account. Ask an Admin.", 403);
+            }
             if (u is null)
             {
                 if (prov["autoCreate"]?.GetValue<bool>() == false && !who.FromGroup) return Err("There is no account for " + who.Email + ". Ask an Admin to add you.", 403);
@@ -174,6 +209,7 @@ static class AuthApi
                 if (who.FromGroup) acc.Update(u.Id, roleFrom: "group");
                 if (u.Name.Length == 0) acc.Update(u.Id, name: who.Name);
             }
+            if (subKey is not null) { db.SetSetting(subKey, u.Id); db.SetSetting("sso-user:" + u.Id, subKey); }
             return Results.Json(SessionFor(u, ctx));
         });
 
@@ -194,6 +230,8 @@ static class AuthApi
         {
             if (Need(ctx, 1, out var who) is { } d) return d;
             var b = await Body(ctx); var u = acc.ById(who!.Id)!;
+            // Single sign-on accounts have no password here: setting one would be a way in that skips the provider's MFA and access rules.
+            if (u.Source == "sso" && u.PassHash is null) return Err("You sign in with single sign-on, so there is no password here to change.", 403);
             if (u.PassHash is not null && !Accounts.VerifyPassword(u.PassHash, Str(b, "current"))) return Err("Your current password is not right.", 403);
             var pw = Str(b, "newPassword");
             if (Accounts.PasswordProblem(pw, u.Email) is { } pm) return Err(pm);
@@ -213,6 +251,8 @@ static class AuthApi
         {
             if (Need(ctx, 1, out var who) is { } d) return d;
             var b = await Body(ctx); var secret = Str(b, "secret");
+            // Someone at an unlocked screen could otherwise put their own authenticator on the account and keep the owner out.
+            if (acc.ById(who!.Id) is { PassHash: { } hash } && !Accounts.VerifyPassword(hash, Str(b, "password"))) return Err("Your password is not right.", 403);
             var step = secret.Length >= 16 ? Accounts.MatchCode(secret, Str(b, "code")) : -1;
             if (step < 0) return Err("That code is not right. Check the key was added exactly.", 400);
             var recovery = acc.EnableTotp(who!.Id, secret, step);
@@ -244,6 +284,8 @@ static class AuthApi
             if (!Accounts.ValidEmail(email)) return Err("Enter a valid email address.");
             if (!Accounts.Levels.Contains(role)) return Err("Choose a level.");
             if (Accounts.Rank(role) > Accounts.Rank(who!.Role)) return Err("You can not give a level above your own.", 403);
+            if (acc.Providers().OfType<JsonObject>().Where(OidcValidator.Usable).FirstOrDefault(x => DomainList(x).Contains(email[(email.LastIndexOf('@') + 1)..])) is { } sp)
+                return Err($"Addresses on that domain sign in with {Str(sp, "name")}. Use that button on the login page instead.", 409);
             if (acc.ByEmail(email) is not null) return Err("There is already an account for that email address.", 409);
             var generated = pw.Length == 0;
             if (generated) pw = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)).Replace('+', 'x').Replace('/', 'y').TrimEnd('=') + "7";
@@ -258,6 +300,8 @@ static class AuthApi
             var u = acc.ById(id); if (u is null) return Err("No such person.", 404);
             if (!MayManage(who!, u)) return Err("Only a Super Admin can change a Super Admin.", 403);
             var b = await Body(ctx); var role = Str(b, "role"); var status = Str(b, "status"); var name = Str(b, "name");
+            if (u.Id == acc.PrimaryId() && ((role.Length > 0 && role != "super_admin") || (status.Length > 0 && status != "active")))
+                return Err("This is the main Super Admin. It can not be switched off or given a lower level.", 403);
             if (role.Length > 0)
             {
                 if (!Accounts.Levels.Contains(role)) return Err("Choose a level.");
@@ -312,6 +356,7 @@ static class AuthApi
         {
             if (Need(ctx, 4, out var who) is { } d) return d;
             var u = acc.ById(id); if (u is null) return Err("No such person.", 404);
+            if (u.Id == acc.PrimaryId()) return Err("The main Super Admin can not be removed.", 403);
             if (!MayManage(who!, u)) return Err("Only a Super Admin can remove a Super Admin.", 403);
             if (u.Id == who!.Id) return Err("You can not remove your own account.", 403);
             if (u.Role == "super_admin" && acc.ActiveSuperAdmins() <= 1) return Err("There must be at least one Super Admin.", 409);

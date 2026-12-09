@@ -8,7 +8,8 @@ using System.Text.RegularExpressions;
 
 class OidcException(string m) : Exception(m);
 
-record SsoResult(string Email, string Name, string? Role, bool FromGroup, string Why);
+/** Subject: the provider's stable id for the person (Microsoft: directory + object id; others: issuer + sub), which stays when their email changes. */
+record SsoResult(string Email, string Name, string? Role, bool FromGroup, string Why, string Subject = "");
 
 sealed class OidcValidator(IHttpClientFactory http)
 {
@@ -112,6 +113,8 @@ sealed class OidcValidator(IHttpClientFactory http)
             if (hasRules && sso["requireGroup"] is JsonValue rg && rg.TryGetValue<bool>(out var req) && req) throw new OidcException(email + " is not in a group that is allowed in.");
         }
         var name = c["name"]?.ToString() ?? "";
-        return new SsoResult(email, name.Length > 0 ? name : email.Split('@')[0], best, fromGroup, why);
+        string oid = c["oid"]?.ToString() ?? "", sub = c["sub"]?.ToString() ?? "", tenantId = c["tid"]?.ToString() ?? "";
+        var subject = oid.Length > 0 && tenantId.Length > 0 ? "ms:" + tenantId + ":" + oid : sub.Length > 0 ? (c["iss"]?.ToString() ?? "") + "|" + sub : "";
+        return new SsoResult(email, name.Length > 0 ? name : email.Split('@')[0], best, fromGroup, why, subject);
     }
 }

@@ -241,6 +241,34 @@
     return { used, free: Math.max(0, rack.units - used), total: rack.units };
   };
 
+  /** A positive number from a field (text or number), or null when it is empty or not a number. */
+  const num = (v) => { const n = typeof v === 'number' ? v : parseFloat(String(v == null ? '' : v).replace(',', '.')); return Number.isFinite(n) && n >= 0 ? n : null; };
+  RB.num = num;
+  /** A device's power draw (W) and weight (kg): its own figure, else its template's (filled from techspecs.ui.com or by hand), else unknown. */
+  RB.deviceDemand = function (d) {
+    const t = RB.get.template(d.templateId) || {};
+    return { watts: num(d.watts) != null ? num(d.watts) : num(t.watts), kg: num(d.kg) != null ? num(d.kg) : num(t.kg) };
+  };
+  /** What a rack carries against its budgets, as planning estimates (Railyard-style roll-up): known load, how many devices have no
+      figure (left out of the subtotal), and the budget and limit, or null when the rack has none (unbudgeted, not a percentage). */
+  RB.rackLoad = function (rackId) {
+    const rack = RB.get.rack(rackId) || {};
+    const out = { watts: 0, kg: 0, unknownW: 0, unknownKg: 0, devices: 0, budget: num(rack.powerBudget) || null, limit: num(rack.weightLimit) || null };
+    RB.get.devicesInRack(rackId).forEach((d) => {
+      const t = RB.get.template(d.templateId) || {};
+      // Patch panels, blanking panels, cable managers and shelves take no power and weigh little: counted when given, never "unknown".
+      const passive = t.category === 'Patch panel' || t.category === 'Accessory';
+      out.devices++;
+      const dm = RB.deviceDemand(d);
+      if (dm.watts == null) { if (!passive) out.unknownW++; } else out.watts += dm.watts;
+      if (dm.kg == null) { if (!passive) out.unknownKg++; } else out.kg += dm.kg;
+    });
+    out.watts = Math.round(out.watts); out.kg = Math.round(out.kg * 10) / 10;
+    out.powerPct = out.budget ? Math.round((out.watts / out.budget) * 100) : null;
+    out.weightPct = out.limit ? Math.round((out.kg / out.limit) * 100) : null;
+    return out;
+  };
+
   RB.uLabel = function (rack, u) {
     return rack.numbering === 'top' ? rack.units - u + 1 : u;
   };

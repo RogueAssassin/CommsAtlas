@@ -57,6 +57,52 @@
     });
   }
 
+  /* ---- Several devices in one rack: Ctrl-click (⌘ on a Mac) adds or removes one, Shift-click takes every device in between.
+     They then move together, by dragging any of them or with the ↑ ↓ keys, keeping their spacing, as one change. ---- */
+  function multiIds() {
+    const ui = RB.ui;
+    return (ui.multi || []).filter((id) => { const d = RB.get.device(id); return d && d.rackId && d.rackId === ui.rackId && d.position != null; });
+  }
+  RB.multiIds = multiIds;
+  function devClick(e, id) {
+    const ui = RB.ui, d = RB.get.device(id);
+    if (!d || !d.rackId || !(e.ctrlKey || e.metaKey || e.shiftKey)) { ui.multi = null; RB.select('device', id); return; }
+    let cur = multiIds();
+    if (!cur.length && ui.sel && ui.sel.type === 'device') { const s0 = RB.get.device(ui.sel.id); if (s0 && s0.rackId === d.rackId) cur = [s0.id]; }
+    if (e.shiftKey && cur.length) {
+      const a = RB.get.device(cur[cur.length - 1]);
+      const lo = Math.min(a.position, d.position), hi = Math.max(a.position + RB.unitsOf(a) - 1, d.position + RB.unitsOf(d) - 1);
+      const span = RB.get.devicesInRack(d.rackId).filter((x) => x.position != null && x.position <= hi && x.position + RB.unitsOf(x) - 1 >= lo).map((x) => x.id);
+      cur = Array.from(new Set(cur.concat(span)));
+    } else cur = cur.includes(id) ? cur.filter((x) => x !== id) : cur.concat([id]);
+    ui.multi = cur.length > 1 ? cur : null;
+    RB.select('device', cur.includes(id) ? id : cur[cur.length - 1] || null);
+  }
+  /** True when every one of these devices can move by delta U and still be inside the rack, clear of every device not moving. */
+  function groupFits(ids, delta) {
+    const devs = ids.map((id) => RB.get.device(id));
+    const rack = RB.get.rack(devs[0].rackId);
+    const moving = new Set(ids);
+    const others = RB.get.devicesInRack(rack.id).filter((o) => !moving.has(o.id) && o.position != null);
+    return devs.every((d) => {
+      const p = d.position + delta, u = RB.unitsOf(d);
+      if (p < 1 || p + u - 1 > rack.units) return false;
+      return !others.some((o) => p <= o.position + RB.unitsOf(o) - 1 && o.position <= p + u - 1);
+    });
+  }
+  function moveGroup(ids, delta) {
+    if (!delta || ids.length < 2) return false;
+    if (!groupFits(ids, delta)) { RB.toast('There is not enough free space to move them there together.', 'error'); return false; }
+    const devs = ids.map((id) => RB.get.device(id));
+    const rack = RB.get.rack(devs[0].rackId);
+    const lo = Math.min(...devs.map((d) => d.position)) + delta, hi = Math.max(...devs.map((d) => d.position + RB.unitsOf(d) - 1)) + delta;
+    return RB.store.commit('Moved ' + devs.length + ' devices to ' + rack.name + ' U' + RB.uLabel(rack, lo) + '-U' + RB.uLabel(rack, hi), (s) => {
+      s.devices.forEach((x) => { if (moving(x.id)) x.position += delta; });
+    });
+    function moving(id) { return ids.indexOf(id) >= 0; }
+  }
+  RB.moveGroup = moveGroup;
+
   function removeDevice(id) {
     const d = RB.get.device(id); if (!d) return;
     RB.store.commit('Removed ' + d.name, (s) => {
@@ -142,7 +188,7 @@
       const v = await RB.modal.form({
         title: 'Add a rack',
         fields: [{ name: 'name', label: 'Rack name', value: nextRackName(), required: true },
-          { name: 'units', label: 'Height in rack units (U)', type: 'number', value: 42, min: 1, max: 60, required: true, half: true, hint: 'Common sizes: 9, 12, 24, 42, 47' },
+          { name: 'units', label: 'Height in rack units (U)', type: 'number', value: 45, min: 1, max: 60, required: true, half: true, hint: 'Common sizes: 9, 12, 24, 42, 45' },
           { name: 'numbering', label: 'Unit numbering', type: 'select', value: 'bottom', half: true, options: [{ value: 'bottom', label: '1 at the bottom' }, { value: 'top', label: '1 at the top' }] }],
         submitLabel: 'Add rack',
       });
@@ -248,6 +294,26 @@
     })));
   };
   if (darkQuery && darkQuery.addEventListener) darkQuery.addEventListener('change', () => { if (RB.themePref() === 'system') RB.applyTheme('system'); });
+
+  /* ---------- tools and the profile menu ---------- */
+  RB.TOOLS = [
+    { id: 'data', label: 'Workspace & backup', icon: 'settings', run: () => RB.openData() },
+    { id: 'import', label: 'Import data (Excel, Word, PDF)', icon: 'sheet', run: () => RB.openSheetImport() },
+    { id: 'builder', label: 'Build a device', icon: 'device', run: () => RB.openBuilder(null) },
+    { id: 'standards', label: 'Rack standards', icon: 'rack', run: () => RB.openRackStandards() },
+    { id: 'connectors', label: 'Connectors', icon: 'link', run: () => RB.openConnectors() },
+    { id: 'history', label: 'Change history', icon: 'history', run: () => RB.openHistory() },
+  ];
+  function profileMenu(anchor) {
+    const user = RB.auth.user && RB.auth.user(), admin = RB.auth.can('users');
+    const items = [{ label: user ? 'Your account' : 'Set up sign-in', icon: user ? 'users' : 'lock', run: () => RB.openAccount() }];
+    if (user && admin) items.push({ label: 'Users & access', icon: 'users', run: () => RB.openUsers() });
+    // With the server, Admins find the tools on their own tab in Users & access; everyone else finds them here.
+    if (!(RB.toolsInUsers && admin)) RB.TOOLS.forEach((t) => items.push({ label: t.label, icon: t.icon, run: t.run }));
+    items.push({ label: 'How it works', icon: 'help', run: () => RB.openHelp() });
+    if (user) items.push({ label: 'Sign out', icon: 'lock', danger: true, run: () => RB.auth.signOut() });
+    showMenu(anchor, items);
+  }
 
   function menuFor(type, id, anchor) {
     const items = [{ label: 'Rename', icon: 'edit', run: () => rename(type, id) }];
@@ -355,6 +421,9 @@
     const geom = rackGeom(rackEl);
     const topU = d.position + RB.unitsOf(d) - 1;
     drag = { id: d.id, el: dev, geom, x: e.clientX, y: e.clientY, grab: topU - uAt(geom, e.clientY), units: RB.unitsOf(d), moved: false, pos: d.position, pointerId: e.pointerId, touch: e.pointerType === 'touch' };
+    // Dragging one of several selected devices moves them all.
+    const group = multiIds();
+    if (group.length > 1 && group.includes(d.id)) { drag.group = group; drag.els = group.map((id) => rackEl.querySelector('.dev[data-dev="' + CSS.escape(id) + '"]')).filter(Boolean); }
   }
   function onPointerMove(e) {
     if (!drag || e.pointerId !== drag.pointerId) return;
@@ -372,8 +441,9 @@
     const pos = top - drag.units + 1;
     drag.pos = pos;
     const H = drag.geom.body.offsetHeight / drag.geom.rack.units;
-    drag.el.style.transform = 'translateY(' + (e.clientY - drag.y) + 'px)';
+    (drag.els || [drag.el]).forEach((x) => { x.style.transform = 'translateY(' + (e.clientY - drag.y) + 'px)'; });
     void H;
+    if (drag.group) { showGhost(drag.geom, pos, drag.units, groupFits(drag.group, pos - RB.get.device(drag.id).position)); return; }
     showGhost(drag.geom, pos, drag.units, RB.fits(drag.geom.rack.id, pos, drag.units, drag.id));
   }
   function onPointerUp(e) {
@@ -386,6 +456,11 @@
     suppressClick = true;
     setTimeout(() => { suppressClick = false; }, 0);
     const d = RB.get.device(dg.id);
+    if (dg.group) {
+      dg.els.forEach((x) => { x.style.transform = ''; });
+      if (dg.pos !== d.position) moveGroup(dg.group, dg.pos - d.position);
+      RB.render(); return;
+    }
     if (dg.pos !== d.position && RB.fits(dg.geom.rack.id, dg.pos, dg.units, dg.id)) { moveDevice(dg.id, dg.pos); RB.ui.sel = { type: 'device', id: dg.id }; RB.render(); }
     else { if (dg.pos !== d.position) RB.toast('That space is taken.', 'error'); RB.render(); }
   }
@@ -486,7 +561,7 @@
     if (slot) { slotAdd(+slot.dataset.u); return; }
 
     const dev = t.closest('.dev');
-    if (dev) { RB.closePopover(); RB.select('device', dev.dataset.dev); return; }
+    if (dev) { RB.closePopover(); devClick(e, dev.dataset.dev); return; }
 
     const row = t.closest('[data-sel-dev]');
     if (row) { RB.select('device', row.dataset.selDev); return; }
@@ -547,6 +622,9 @@
   }
 
   function nudge(dir) {
+    // Several selected: they move together, one U at a time, keeping their spacing.
+    const group = multiIds();
+    if (group.length > 1) { moveGroup(group, dir); return; }
     const sel = RB.ui.sel;
     if (!sel || sel.type !== 'device') return;
     const d = RB.get.device(sel.id);
@@ -630,6 +708,9 @@
     switch (a) {
       case 'undo': RB.store.undo(); break;
       case 'redo': RB.store.redo(); break;
+      case 'group-up': moveGroup(multiIds(), 1); break;
+      case 'group-down': moveGroup(multiIds(), -1); break;
+      case 'group-clear': RB.ui.multi = null; RB.render(); break;
       case 'vlans': RB.closeDrawers(); RB.openVlans(); break;
       case 'site-vlans': RB.closeDrawers(); RB.openVlans({ siteId: el.dataset.id }); break;
       case 'site-wifi': RB.closeDrawers(); RB.openVlans({ siteId: el.dataset.id, tab: 'wlan' }); break;
@@ -642,7 +723,7 @@
       case 'history': RB.closeDrawers(); RB.openHistory(); break;
       case 'data': RB.closeDrawers(); RB.openData(); break;
       case 'help': RB.closeDrawers(); RB.openHelp(); break;
-      case 'account': RB.closeDrawers(); RB.openAccount(); break;
+      case 'account': RB.closeDrawers(); profileMenu(el); break;
       case 'users': RB.closeDrawers(); RB.openUsers(); break;
       case 'tenants': RB.closeDrawers(); if (RB.openTenants) RB.openTenants(); break;
       case 'print': RB.openPrint(); break;
@@ -709,6 +790,15 @@
         if (!(n >= 1 && n <= 60)) { RB.toast('Racks can be 1 to 60 units high.', 'error'); RB.render(); return; }
         if (n < highest) { RB.toast('Devices sit up to U' + highest + '. Move them down before making the rack smaller.', 'error'); RB.render(); return; }
         value = n;
+      }
+      const NUMS = { powerBudget: [100000, 'power budget', 'W'], weightLimit: [5000, 'weight limit', 'kg'], watts: [20000, 'power draw', 'W'], kg: [2000, 'weight', 'kg'] };
+      if (NUMS[field]) {
+        const [max, what, unit] = NUMS[field];
+        const n = value === '' ? null : RB.num(value);
+        if (value !== '' && (n == null || n > max)) { RB.toast('Enter the ' + what + ' in ' + unit + ', from 0 to ' + max + '.', 'error'); RB.render(); return; }
+        if ((item[field] == null ? null : item[field]) === n) return;
+        RB.store.commit('Changed the ' + what + ' of ' + item.name, (s) => { s[coll].find((x) => x.id === id)[field] = n; });
+        return;
       }
       if (kind === 'room' && field === 'place') {
         // A comms room sits straight under its site, or under one of the site's floors or buildings.
@@ -810,6 +900,7 @@
       if (closeMenu()) { if (menuAnchor && menuAnchor.isConnected) menuAnchor.focus(); return; }
       if (RB.modal.closeTop()) return;
       if (RB.closePopover()) return;
+      if (RB.ui.multi) { RB.ui.multi = null; RB.render(); return; }
       if (ui.patchMode || ui.placing) { ui.patchMode = false; ui.patchFrom = null; ui.placing = null; RB.render(); return; }
       if ($('#app').matches('.nav-open, .lib-open, .insp-open')) { RB.closeDrawers(); return; }
       if (ui.traceHops) { RB.clearTrace(); return; }

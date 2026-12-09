@@ -14,14 +14,6 @@
   const serverOn = () => !!(RB.server && RB.server.on && RB.server.headers && RB.server.headers().Authorization);
 
   /* ---------- reading pictures and PDFs ---------- */
-  function loadScript(src) {
-    return new Promise((resolve, reject) => {
-      if (window.pdfjsLib) { resolve(); return; }
-      const s = document.createElement('script');
-      s.src = src; s.onload = resolve; s.onerror = () => reject(new Error('The PDF reader could not be loaded.'));
-      document.head.appendChild(s);
-    });
-  }
   function decode(file) {
     return new Promise((resolve, reject) => {
       const u = URL.createObjectURL(file), img = new Image();
@@ -36,8 +28,8 @@
   /** Opens a file as a list of pages: a picture is one page, a PDF has one page per sheet. page(i) draws page i on a canvas. */
   async function openSource(file) {
     if (isPdf(file)) {
-      await loadScript('/vendor/pdf.min.js');
-      window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js';
+      if (!window.pdfjsLib) window.pdfjsLib = await import('/vendor/pdf.min.mjs');
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.mjs';
       let doc;
       try { doc = await window.pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()), isEvalSupported: false }).promise; }
       catch (e) { throw new Error(/password/i.test(e && e.message) ? '“' + file.name + '” is password protected.' : '“' + file.name + '” could not be read as a PDF.'); }

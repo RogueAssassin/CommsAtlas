@@ -64,6 +64,14 @@
         submitLabel: c ? 'Save' : 'Add',
       });
       if (!v) return;
+      // Read once, without saving, so a wrong key, address or certificate is found now and not at the first Pull.
+      if (v.apiKey || (c && v.url !== c.url)) {
+        RB.toast('Checking the key with UniFi…');
+        let k;
+        try { k = await call('POST', '/api/v1/connectors/check-key', { id: c ? c.id : '', type: v.type, url: v.url, apiKey: v.apiKey, allowSelfSigned: v.allowSelfSigned }); } catch (err) { k = { ok: false, j: { error: err.message } }; }
+        if (k.ok && k.j.ok) RB.toast('The key works: ' + k.j.siteCount + ' site' + (k.j.siteCount === 1 ? '' : 's') + ', ' + k.j.deviceCount + ' devices.');
+        else if (!(await RB.modal.confirm('UniFi did not accept this: ' + ((k.j && k.j.error) || 'no answer') + '\n\nSave the connector anyway?', { okLabel: 'Save anyway' }))) return;
+      }
       const r = await call('PUT', '/api/v1/connectors', Object.assign({ id: c ? c.id : '' }, v));
       if (!r.ok) { RB.toast(r.j.error || 'The server didn’t save it.', 'error'); return; }
       RB.toast(c ? 'Connector saved' : 'Connector added. Press Test to check its key.');

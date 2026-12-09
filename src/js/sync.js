@@ -37,14 +37,72 @@
     return { status: res.status, ok: res.ok, j };
   }
 
+  /* ---------- several people at once: a three-way merge ----------
+     srvBase is the workspace as the server last had it (as we last read or saved it). Someone else's save and our unsaved changes are
+     both compared with it, item by item (each site, rack, device, cable… by its id, then field by field), so both sets of changes are
+     kept. Only where two people changed the same field of the same item does ours win. */
+  let srvBase = null;
+  const J = (x) => JSON.stringify(x === undefined ? null : x);
+  const isObj = (x) => x && typeof x === 'object' && !Array.isArray(x);
+  const byId = (a) => Array.isArray(a) && a.length > 0 && a.every((x) => isObj(x) && x.id != null);
+  function merge3(b, m, t) {
+    const jb = J(b), jm = J(m), jt = J(t);
+    if (jm === jt) return m;
+    if (jm === jb) return t;   // only they changed it
+    if (jt === jb) return m;   // only we changed it
+    if (isObj(m) && isObj(t)) {
+      const bo = isObj(b) ? b : {}, out = {};
+      new Set(Object.keys(t).concat(Object.keys(m))).forEach((k) => {
+        const v = merge3(bo[k], m[k], t[k]);
+        if (v !== undefined) out[k] = v;
+      });
+      return out;
+    }
+    if (Array.isArray(m) && Array.isArray(t) && (byId(m) || byId(t)) && (!b || Array.isArray(b))) {
+      const bm = new Map((b || []).filter(isObj).map((x) => [String(x.id), x]));
+      const mm = new Map(m.map((x) => [String(x.id), x])), tm = new Map(t.map((x) => [String(x.id), x]));
+      const out = [];
+      const take = (id) => {
+        const bx = bm.get(id), mx = mm.get(id), tx = tm.get(id);
+        if (mx === undefined && tx === undefined) return;
+        if (mx === undefined) { if (bx === undefined || J(bx) !== J(tx)) out.push(tx); return; } // we removed it: gone, unless they changed it since
+        if (tx === undefined) { if (bx === undefined || J(bx) !== J(mx)) out.push(mx); return; } // they removed it: gone, unless we changed it
+        out.push(merge3(bx, mx, tx));
+      };
+      const seen = new Set();
+      t.forEach((x) => { const id = String(x.id); seen.add(id); take(id); });
+      m.forEach((x) => { const id = String(x.id); if (!seen.has(id)) take(id); });
+      return out;
+    }
+    return m; // both changed the same value: ours
+  }
+  RB.merge3 = function (b, m, t) {
+    const out = merge3(b, m, t);
+    // The change list is a union of both, newest first.
+    if (out && Array.isArray(m && m.history) && Array.isArray(t && t.history)) {
+      const seen = new Set(), all = [];
+      m.history.concat(t.history).forEach((h) => { const k = h.ts + '|' + h.text + '|' + (h.by || ''); if (!seen.has(k)) { seen.add(k); all.push(h); } });
+      out.history = all.sort((x, y) => y.ts - x.ts).slice(0, 400);
+    }
+    return out;
+  };
+  const unsaved = () => srvBase != null && J(S()) !== srvBase;
+
   async function pull(quiet) {
     const r = await call('GET', base() + '/workspace');
     if (r.status === 401) { setStatus('signin', r.j.error); return false; }
     if (!r.ok) { setStatus('offline', r.j.error || 'HTTP ' + r.status); return false; }
     if (r.j.workspace && r.j.rev !== RB.store.serverRev) {
-      RB.store.adopt(r.j.workspace, r.j.rev);
+      const theirs = r.j.workspace, theirText = JSON.stringify(theirs);
+      if (unsaved()) {
+        // We have changes not yet saved: keep them on top of theirs, then save the result.
+        const mine = JSON.parse(JSON.stringify(S()));
+        RB.store.adopt(RB.merge3(JSON.parse(srvBase), mine, theirs), r.j.rev);
+        srvBase = theirText;
+        schedule();
+      } else { RB.store.adopt(theirs, r.j.rev); srvBase = J(S()); }
       if (!quiet) RB.toast('Updated with the latest changes' + (r.j.savedBy ? ' from ' + r.j.savedBy : ''));
-    } else RB.store.serverRev = r.j.rev || 0;
+    } else { RB.store.serverRev = r.j.rev || 0; if (r.j.workspace && srvBase == null) srvBase = J(r.j.workspace); }
     return r.j;
   }
 
@@ -54,12 +112,18 @@
     inFlight = true; pending = false;
     setStatus('saving');
     try {
-      const r = await call('PUT', base() + '/workspace', { rev: RB.store.serverRev, workspace: S() });
-      if (r.ok) { RB.store.serverRev = r.j.rev; setStatus('ok'); }
+      const sent = J(S());
+      const r = await call('PUT', base() + '/workspace', { rev: RB.store.serverRev, workspace: JSON.parse(sent) });
+      if (r.ok) {
+        RB.store.serverRev = r.j.rev; srvBase = sent; setStatus('ok');
+        // The server leaves out anything above this person's level, so show what is really saved.
+        if (r.j.dropped > 0) { RB.store.serverRev = -1; await pull(true); RB.toast('Some changes need a higher level, so they were not saved.', 'error'); }
+      }
       else if (r.status === 409) {
+        // Someone else saved first: bring in their changes and keep ours on top (pull merges and saves again).
         await pull(true);
-        setStatus('conflict', 'Someone else saved at the same moment');
-        RB.toast('Someone else saved a change at the same moment, so you now see their version. Please make your last change again.', 'error');
+        setStatus('conflict', 'Merged with a save made at the same time');
+        RB.toast('Merged with changes made at the same time. Both are kept.');
       } else if (r.status === 401) setStatus('signin', r.j.error);
       else if (r.status === 403) setStatus('readonly', r.j.error);
       else setStatus('offline', r.j.error || 'HTTP ' + r.status);
@@ -77,7 +141,7 @@
   /** Opens the current tenant's records from the server; a brand-new tenant is saved as an empty workspace so it exists there. */
   srv.openTenant = async function (isNew) {
     if (!srv.on || !hasCredential()) return;
-    RB.store.serverRev = 0;
+    RB.store.serverRev = 0; srvBase = null; // a different tenant: nothing to merge with
     const got = await pull(true);
     if (got && !got.workspace && (isNew || (RB.auth.rank() >= 4 && (S().sites.length || S().racks.length)))) await push();
   };
@@ -110,7 +174,7 @@
         if (r.ok && r.j.rev && r.j.rev !== RB.store.serverRev) await pull(false);
         else if (r.status === 401) setStatus('signin');
       } catch (e) { setStatus('offline', e.message); }
-    }, 20000);
+    }, 5000);
   };
 
   srv.call = call;

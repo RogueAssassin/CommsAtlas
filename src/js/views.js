@@ -401,6 +401,9 @@
       const occ = RB.occupancy(r.id);
       const pct = occ.total ? Math.round((occ.used / occ.total) * 100) : 0;
       if (pct >= 90) items.push(['rack', r.id, r.name + ' is ' + pct + '% full', occ.total - occ.used + 'U free']);
+      const L = RB.rackLoad(r.id);
+      if (L.powerPct != null && L.powerPct >= 90) items.push(['rack', r.id, r.name + (L.powerPct > 100 ? ' is over its power budget' : ' is near its power budget'), L.watts + ' of ' + L.budget + ' W']);
+      if (L.weightPct != null && L.weightPct >= 90) items.push(['rack', r.id, r.name + (L.weightPct > 100 ? ' is over its weight limit' : ' is near its weight limit'), L.kg + ' of ' + L.limit + ' kg']);
       RB.get.devicesInRack(r.id).forEach((d) => {
         const t = RB.get.template(d.templateId) || {};
         if (NEEDS_IP.indexOf(t.category) >= 0 && !String(d.ip || '').trim()) items.push(['device', d.id, d.name + ' has no IP address', r.name]);
@@ -635,7 +638,21 @@
     let html = '<button type="button" class="icon-btn insp-close" data-act="close-insp" aria-label="Close details">' + ic('close') + '</button>';
     if (!sel) {
       html += '<div class="insp-sec"><h2>' + esc(S().workspace) + '</h2><p class="muted">Pick a location, room or rack on the left. Select a device to see its details here.</p></div>' +
-        '<div class="insp-sec"><h3>Recent changes</h3><ol class="history history--mini">' + S().history.slice(0, 8).map((h) => '<li><time>' + esc(RB.fmtDate(h.ts)) + '</time><span>' + esc(h.text) + (h.by ? ' <em class="by">· ' + esc(h.by) + '</em>' : '') + '</span></li>').join('') + '</ol><button type="button" class="link-btn" data-act="history">All changes</button></div>';
+        '<div class="insp-sec"><h3>Recent changes</h3><ol class="history history--mini">' + collapsed(S().history).slice(0, 8).map((h) => '<li><time>' + esc(RB.fmtDate(h.ts)) + '</time><span>' + esc(h.text) + (h.n > 1 ? ' ×' + h.n : '') + (h.by ? ' <em class="by">· ' + esc(h.by) + '</em>' : '') + '</span></li>').join('') + '</ol><button type="button" class="link-btn" data-act="history">All changes</button></div>';
+      host.innerHTML = html;
+      return;
+    }
+    // Several devices selected in this rack: what they are, and moving them together.
+    const multi = RB.multiIds ? RB.multiIds() : [];
+    if (multi.length > 1) {
+      const rack = RB.get.rack(ui.rackId);
+      const devs = multi.map((id) => RB.get.device(id)).sort((a, b) => b.position - a.position);
+      const units = devs.reduce((n, d) => n + RB.unitsOf(d), 0);
+      html += '<div class="insp-sec"><h2>' + devs.length + ' devices selected</h2><p class="muted">In ' + esc(rack.name) + ', ' + units + 'U in all. They move together and keep their spacing.</p>' +
+        '<ul class="multi-list">' + devs.map((d) => '<li><span class="multi-u">U' + esc(String(RB.uLabel(rack, d.position + RB.unitsOf(d) - 1))) + '</span>' + esc(d.name) + '</li>').join('') + '</ul>' +
+        '<div class="btn-row"><button type="button" class="btn sm" data-act="group-up">' + ic('up', 14) + ' Move up 1U</button><button type="button" class="btn sm" data-act="group-down">' + ic('down', 14) + ' Move down 1U</button></div>' +
+        '<p class="hint">Drag any of them to move them all, or use the ↑ ↓ keys. Ctrl-click (⌘ on a Mac) adds or removes a device, Shift-click selects every device in between, Esc clears.</p>' +
+        '<button type="button" class="link-btn" data-act="group-clear">Clear the selection</button></div>';
       host.innerHTML = html;
       return;
     }
@@ -659,6 +676,31 @@
     host.innerHTML = html;
   }
 
+  /** The rack's power and weight against its budget: planning estimates from each device's figures, unknowns left out and counted. */
+  function rackLoadHtml(r) {
+    const L = RB.rackLoad(r.id);
+    const bar = (label, have, cap, pct, unit, unknown, what) => {
+      const level = pct == null ? '' : pct > 100 ? ' is-over' : pct >= 85 ? ' is-near' : '';
+      return '<div class="load-row' + level + '"><div class="load-head"><span>' + label + '</span><b>' + have + ' ' + unit + (cap ? ' of ' + cap + ' ' + unit + ' <small>(' + pct + '%)</small>' : ' <small>no ' + what + ' set</small>') + '</b></div>' +
+        (cap ? '<div class="occ load-bar"><span style="width:' + Math.min(100, pct) + '%"></span></div>' : '') +
+        (unknown ? '<small class="muted">' + unknown + (unknown === 1 ? ' device' : ' devices') + ' without a figure ' + (unknown === 1 ? 'is' : 'are') + ' left out.</small>' : '') + '</div>';
+    };
+    if (!L.devices) return '';
+    return '<div class="rack-load" aria-label="Power and weight">' +
+      bar('Power', L.watts, L.budget, L.powerPct, 'W', L.unknownW, 'budget') +
+      bar('Weight', L.kg, L.limit, L.weightPct, 'kg', L.unknownKg, 'limit') +
+      '<p class="hint">Planning estimates from each device’s figures, not meter readings.</p></div>';
+  }
+
+  function collapsed(list) {
+    const out = [];
+    list.forEach((h) => {
+      const last = out[out.length - 1];
+      if (last && last.text === h.text && last.by === h.by) last.n++; else out.push({ ts: h.ts, text: h.text, by: h.by, n: 1 });
+    });
+    return out;
+  }
+
   function rackInspector(r) {
     const occ = RB.occupancy(r.id);
     const rooms = S().rooms.map((x) => '<option value="' + x.id + '"' + (x.id === r.roomId ? ' selected' : '') + '>' + esc(RB.get.pathOfRoom(x)) + '</option>').join('');
@@ -667,7 +709,8 @@
       '<div class="ifield-row">' + input('units', 'Height (U)', r.units, 'number', ' min="1" max="60"') +
       '<label class="ifield"><span>Unit numbering</span><select data-f="numbering"><option value="bottom"' + (r.numbering !== 'top' ? ' selected' : '') + '>1 at the bottom</option><option value="top"' + (r.numbering === 'top' ? ' selected' : '') + '>1 at the top</option></select></label></div>' +
       '<label class="ifield"><span>Comms room</span><select data-f="roomId">' + rooms + '</select></label>' +
-      '<div class="occ-big"><div class="occ"><span style="width:' + Math.round((occ.used / occ.total) * 100) + '%"></span></div><small>' + occ.used + 'U used · ' + occ.free + 'U free</small></div></div>' +
+      '<div class="occ-big"><div class="occ"><span style="width:' + Math.round((occ.used / occ.total) * 100) + '%"></span></div><small>' + occ.used + 'U used · ' + occ.free + 'U free</small></div>' + rackLoadHtml(r) +
+      '<div class="ifield-row">' + input('powerBudget', 'Power budget (W)', r.powerBudget, 'number', ' min="0" max="100000" step="50" placeholder="Not set"') + input('weightLimit', 'Weight limit (kg)', r.weightLimit, 'number', ' min="0" max="5000" step="10" placeholder="Not set"') + '</div></div>' +
       notesCard('rack', r.id, r.notes) +
       '<div class="insp-sec btn-col"><button type="button" class="btn sm" data-act="print">' + ic('print', 14) + ' Print / PDF</button><button type="button" class="btn sm" data-act="rack-xlsx">' + ic('sheet', 14) + ' Port maps (Excel)</button><button type="button" class="btn sm" data-dup-rack="' + r.id + '">' + ic('copy', 14) + ' Duplicate rack</button><button type="button" class="btn btn--danger-ghost sm" data-del="rack" data-id="' + r.id + '">' + ic('trash', 14) + ' Delete rack</button></div>';
   }
@@ -715,7 +758,9 @@
       '<div class="ifield-row">' + input('mac', 'MAC address', d.mac) + input('platform', HOST_CATS.indexOf(t.category) >= 0 ? 'Platform / OS' : 'Firmware / platform', d.platform, 'text', ' list="platformList" placeholder="' + (HOST_CATS.indexOf(t.category) >= 0 ? 'e.g. Proxmox VE 8' : 'e.g. UniFi OS') + '"') + '</div>' +
       '<datalist id="platformList">' + RB.PLATFORMS.map((p) => '<option value="' + esc(p) + '">').join('') + '</datalist>' +
       '<div class="ifield-row">' + input('purchaseDate', 'Purchase date', d.purchaseDate, 'date') + input('startDate', 'In service since', d.startDate, 'date') + '</div>' +
-      input('assetTag', 'Asset tag', d.assetTag) + '</div>' +
+      input('assetTag', 'Asset tag', d.assetTag) +
+      (d.rackId ? '<div class="ifield-row">' + input('watts', 'Power draw (W)', d.watts, 'number', ' min="0" max="20000" placeholder="' + esc(RB.num(t.watts) != null ? t.watts + ' (its type)' : 'Unknown') + '"') + input('kg', 'Weight (kg)', d.kg, 'number', ' min="0" max="2000" step="0.1" placeholder="' + esc(RB.num(t.kg) != null ? t.kg + ' (its type)' : 'Unknown') + '"') + '</div>' : '') + '</div>' +
+      (RB.techSpecs ? RB.techSpecs.inspectorHtml(d, t) : '') +
       '<div class="insp-sec photo-sec"><h3>Photo</h3>' + (d.photo ? '<img class="photo" src="' + d.photo + '" alt="Photo of ' + esc(d.name) + '"><div class="btn-row"><button type="button" class="btn sm" data-photo="' + d.id + '">Replace</button><button type="button" class="btn btn--danger-ghost sm" data-photo-del="' + d.id + '">Remove</button></div>' : '<button type="button" class="btn sm" data-photo="' + d.id + '">' + ic('image', 14) + ' Add a photo</button>') + '</div>' +
       notesCard('device', d.id, d.notes) +
       (ports.length ? '<div class="insp-sec"><h3>Ports <small class="muted">' + usedCount + ' of ' + ports.length + ' in use</small></h3><div class="port-table"><table class="tbl tbl--click tbl--tight"><thead><tr><th>Port</th><th>Label</th><th>VLAN</th><th>Connected to</th></tr></thead><tbody>' + portRows + '</tbody></table></div></div>' : '') +

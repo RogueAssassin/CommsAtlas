@@ -176,10 +176,19 @@
     const isNew = !existing || (opts && opts.copy);
     const inUse = existing ? S().devices.filter((d) => d.templateId === existing.id).length : 0;
 
+    const libOn = !!(RB.server && RB.server.on);
     const body = RB.html('<div class="builder">' +
       '<div class="builder-form">' +
+      // The NetBox community device-type library (read by the server): fills in height, ports, power and weight for one model.
+      (libOn ? '<section class="devlib"><h3 class="sub">Fill in from the device library</h3>' +
+        '<p class="hint">About 5,000 models from 500 makers (Dell, HPE, Cisco, APC, Fortinet, Synology…), from the NetBox community library. UniFi gear: use its tech specs instead.</p>' +
+        '<div class="devlib-row"><label><span>Maker</span><input name="libMaker" list="devlibMakers" autocomplete="off" placeholder="Start typing, e.g. Dell"></label>' +
+        '<label><span>Model</span><input name="libModel" list="devlibModels" autocomplete="off" placeholder="Choose a maker first" disabled></label>' +
+        '<button type="button" class="btn sm" data-lib-fill disabled>Fill in</button></div>' +
+        '<datalist id="devlibMakers"></datalist><datalist id="devlibModels"></datalist><p class="hint devlib-say" aria-live="polite"></p></section>' : '') +
       '<div class="row2">' + fieldHtml({ name: 'name', label: 'Name', value: draft.name, placeholder: 'e.g. Core switch 48 port' }) + fieldHtml({ name: 'category', label: 'Category', type: 'select', value: draft.category, options: RB.CATEGORIES.map((c) => ({ value: c, label: c })) }) + '</div>' +
       '<div class="row2">' + fieldHtml({ name: 'maker', label: 'Manufacturer', value: draft.maker, list: Array.from(new Set(S().templates.map((t) => t.maker).filter(Boolean))) }) + fieldHtml({ name: 'model', label: 'Model', value: draft.model }) + '</div>' +
+      '<div class="row2">' + fieldHtml({ name: 'watts', label: 'Power draw (W)', type: 'number', value: draft.watts == null ? '' : draft.watts, min: 0, max: 20000 }) + fieldHtml({ name: 'kg', label: 'Weight (kg)', type: 'number', value: draft.kg == null ? '' : draft.kg, min: 0, max: 2000, step: 0.1 }) + '</div>' +
       '<div class="row2">' + fieldHtml({ name: 'units', label: 'Height in rack units (0 = not in a rack: outlets, access points…)', type: 'number', value: draft.units, min: 0, max: 20 }) +
       '<div class="field"><label>Colour</label><div class="swatches">' + ['#1e3a8a', '#172554', '#3f3f46', '#262626', '#171717', '#7f1d1d', '#14532d', '#334155', '#a1a1aa', '#f5f5f5'].map((c) => '<button type="button" class="swatch' + (c === draft.color ? ' is-on' : '') + '" data-color="' + c + '" style="background:' + c + '" aria-label="Colour ' + c + '"></button>').join('') + '<input type="color" name="color" value="' + esc(draft.color) + '" aria-label="Custom colour"></div></div></div>' +
       fieldHtml({ name: 'screen', label: 'UniFi-style screen on the front (the small display at the right-hand end of UniFi switches, gateways and recorders)', type: 'checkbox', value: draft.screen }) +
@@ -216,6 +225,52 @@
       draft.color = body.querySelector('[name=color]').value;
       draft.passthrough = body.querySelector('[name=passthrough]').checked;
       draft.screen = body.querySelector('[name=screen]').checked;
+      draft.watts = RB.num(body.querySelector('[name=watts]').value);
+      draft.kg = RB.num(body.querySelector('[name=kg]').value);
+    }
+    if (libOn) {
+      const say = (t) => { body.querySelector('.devlib-say').textContent = t || ''; };
+      const mk = body.querySelector('[name=libMaker]'), md = body.querySelector('[name=libModel]'), fill = body.querySelector('[data-lib-fill]');
+      let makers = null, makersP = null, models = [];
+      const opts = (list) => list.map((x) => '<option value="' + esc(x) + '">').join('');
+      // Read once; a maker typed or pasted before the list arrives waits for it.
+      const loadMakers = () => makersP || (makersP = (async () => {
+        say('Reading the list of makers…');
+        const r = await RB.server.call('GET', '/api/v1/devicelib/makers');
+        if (!r.ok) { makersP = null; say((r.j && r.j.error) || 'The device library could not be read.'); return; }
+        makers = r.j.makers; body.querySelector('#devlibMakers').innerHTML = opts(makers); say('');
+      })());
+      mk.addEventListener('focus', () => { loadMakers(); });
+      mk.addEventListener('change', async () => {
+        await loadMakers();
+        const name = (makers || []).find((x) => x.toLowerCase() === mk.value.trim().toLowerCase());
+        md.value = ''; md.disabled = true; fill.disabled = true; models = [];
+        if (!name) { if (mk.value.trim()) say('Pick a maker from the list.'); return; }
+        mk.value = name; say('Reading ' + name + '’s models…');
+        const r = await RB.server.call('GET', '/api/v1/devicelib/models?maker=' + encodeURIComponent(name));
+        if (!r.ok) { say((r.j && r.j.error) || 'The models could not be read.'); return; }
+        models = r.j.models; body.querySelector('#devlibModels').innerHTML = opts(models.map((x) => x.name));
+        md.disabled = false; md.placeholder = models.length + ' models: start typing'; say(''); md.focus();
+      });
+      ['input', 'change'].forEach((ev) => md.addEventListener(ev, () => { fill.disabled = !models.some((x) => x.name.toLowerCase() === md.value.trim().toLowerCase()); }));
+      fill.addEventListener('click', async () => {
+        const m = models.find((x) => x.name.toLowerCase() === md.value.trim().toLowerCase()); if (!m) return;
+        fill.disabled = true; say('Reading ' + m.name + '…');
+        const r = await RB.server.call('GET', '/api/v1/devicelib/device?maker=' + encodeURIComponent(mk.value) + '&file=' + encodeURIComponent(m.file));
+        fill.disabled = false;
+        if (!r.ok) { say((r.j && r.j.error) || 'That model could not be read.'); return; }
+        const x = r.j;
+        readTop();
+        const set = (n, v) => { const el = body.querySelector('[name=' + n + ']'); if (el) el.value = v == null ? '' : v; };
+        set('name', draft.name || (x.maker + ' ' + x.model)); set('maker', x.maker); set('model', x.model);
+        set('units', x.units); set('watts', x.watts); set('kg', x.kg);
+        if (RB.CATEGORIES.includes(x.category)) set('category', x.category);
+        body.querySelector('[name=passthrough]').checked = !!x.passthrough;
+        draft.groups = (x.groups || []).filter((gp) => RB.PORT_TYPES.includes(gp.type));
+        readTop(); drawGroups(); preview();
+        const n = draft.groups.reduce((a, gp) => a + gp.count, 0);
+        say('Filled in from ' + x.maker + ' ' + x.model + ': ' + x.units + 'U, ' + n + ' port' + (n === 1 ? '' : 's') + (x.watts ? ', ' + x.watts + ' W' : '') + (x.kg ? ', ' + x.kg + ' kg' : '') + '. Check the ports against the unit on site.');
+      });
     }
     function preview() {
       readTop();
@@ -288,7 +343,7 @@
         const conflict = S().devices.some((d) => d.templateId === existing.id && d.rackId && (draft.units === 0 || !RB.fits(d.rackId, d.position, draft.units, d.id)));
         if (conflict) { RB.toast('The new height does not fit where these devices are placed. Move them first.', 'error'); return; }
       }
-      const clean = { id: draft.id, name: draft.name, maker: draft.maker, model: draft.model, category: draft.category, units: draft.units, color: draft.color, passthrough: draft.passthrough, screen: !!draft.screen, groups: draft.groups.map((gp) => ({ type: gp.type, count: RB.clamp(+gp.count || 1, 1, 96), rows: RB.clamp(+gp.rows || 1, 1, 4), side: gp.side === 'rear' ? 'rear' : 'front', prefix: gp.prefix || '', start: isNaN(+gp.start) ? 1 : +gp.start })) };
+      const clean = { id: draft.id, name: draft.name, maker: draft.maker, model: draft.model, category: draft.category, units: draft.units, color: draft.color, passthrough: draft.passthrough, screen: !!draft.screen, watts: RB.num(draft.watts), kg: RB.num(draft.kg), groups: draft.groups.map((gp) => ({ type: gp.type, count: RB.clamp(+gp.count || 1, 1, 96), rows: RB.clamp(+gp.rows || 1, 1, 4), side: gp.side === 'rear' ? 'rear' : 'front', prefix: gp.prefix || '', start: isNaN(+gp.start) ? 1 : +gp.start })) };
       m.close();
       RB.store.commit((isNew ? 'Added device template ' : 'Edited device template ') + clean.name, (s) => {
         const i = s.templates.findIndex((t) => t.id === clean.id);
